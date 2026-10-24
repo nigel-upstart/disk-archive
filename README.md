@@ -14,6 +14,12 @@ and be cautious until you have confidence in it. Redaction is hard.
 
 ## Safety contract
 
+The merged pipeline requires verified upload before deletion, injective S3 object keys,
+and a metadata-only `--dry-run` with no explicit writes or network initialization.
+Normal operation requires cooperative quiescent ownership; these checks do not make
+unlink atomic against uncooperative writers. Secret values must never enter logs or state.
+The legacy reference does **not** satisfy all these guarantees; its CLI is disabled.
+
 Encoded-secret preflight conservatively blocks and retains files when decoded
 redaction is unavailable. A literal secret sharing a JSONL carrier with common
 escapes (such as `\\n` or `\\"`) can therefore retain the entire file rather than
@@ -31,6 +37,14 @@ are required, with no defaults. Env-file lookup is `--env-file`, then
 `$XDG_CONFIG_HOME/disk-archive/.env`, then `./.env`. See the
 [configuration contract](crates/core/README.md) for supported settings. This is
 not a production setup or migration guide.
+
+## Operator documentation (preparation only)
+
+Draft [usage/configuration](docs/usage.md) and [migration/recovery](docs/migration-recovery.md)
+guides describe merged pipeline behavior. They are not authorization to run on real
+roots; final command and migration validation are still pending.
+Before any normal Rust start, the operator must stop the old Python job and eligible writers.
+Development workers must not stop or operate on them.
 
 ## Development
 
@@ -54,12 +68,15 @@ does not modify them, and make no AWS calls. They do not establish full parity.
 The stdlib-only synthetic redaction parity check is:
 
 ```sh
-python3 legacy/python/tests/golden.py --check
+python3 -B legacy/python/tests/golden.py --check
+python3 -B scripts/frozen-oracle.py
 ```
 
 See [`legacy/python/README.md`](legacy/python/README.md) for reference provenance,
-limitations, fixtures, and the optional pytest command. No AWS calls or production
-files are involved in the parity check.
+limitations, fixtures, and the optional pytest command. The lasting [frozen-oracle provenance](docs/redaction-oracle.md)
+explains the copied fixtures and real Rust comparison. Integrity-only checking is not Rust
+parity; reference retirement is pending a fresh Rust test. No AWS calls or production
+files are involved in these checks.
 
 ## Optional profiling
 
