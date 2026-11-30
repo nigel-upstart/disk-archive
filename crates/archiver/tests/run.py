@@ -40,6 +40,8 @@ def main():
     parser.add_argument("--profiling", action="store_true")
     parser.add_argument("--dry-run-audit", action="store_true")
     args = parser.parse_args()
+    if args.dry_run_audit and (not args.profiling or args.audit):
+        parser.error("--dry-run-audit requires --profiling and cannot be combined with --audit")
     if args.audit:
         # Reuse task check's workspace/all-features graph, not a narrower SDK/native build.
         binary = executable(["test", "--workspace", "--all-features", "--locked", "--no-run"], "pipeline", "test")
@@ -53,8 +55,6 @@ def main():
         subprocess.run([sys.executable, "-B", str(TESTS / "audit_processes.py"),
                         "--self-test"], cwd=ROOT, check=True)
         if args.dry_run_audit:
-            if not args.profiling:
-                raise ValueError("dry-run audit requires all profiling features")
             subprocess.run([sys.executable, "-B", str(ROOT / "scripts/profile-dry-run.py"),
                             "--binary", binary], cwd=ROOT, check=True)
     return 0

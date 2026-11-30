@@ -17,6 +17,10 @@ pub struct ConsoleObservation {
 
 /// Observe the fixed loopback console endpoint for at most five seconds.
 /// The synthetic diagnostic driver calls this explicitly, never the production hot path.
+/// Requires a Tokio runtime with both I/O and time enabled.
+///
+/// # Panics
+/// A missing time driver panics before connecting; this is not a `ProfileError`.
 ///
 /// # Errors
 /// No connection, no polled tasks, oversized response or transport failure fails statically.

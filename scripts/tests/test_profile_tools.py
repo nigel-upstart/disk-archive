@@ -2,6 +2,8 @@
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
+import sys
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -47,6 +49,16 @@ class BuildTests(unittest.TestCase):
 
 
 class DryRunAuditTests(unittest.TestCase):
+    def test_invalid_runner_options_are_reported_before_build(self):
+        script = ROOT / "crates/archiver/tests/run.py"
+        for other in ([], ["--audit", "--profiling"]):
+            with self.subTest(other=other):
+                result = subprocess.run([sys.executable, str(script), "--dry-run-audit", *other],
+                                        capture_output=True, text=True, timeout=5, check=False)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("--dry-run-audit requires --profiling and cannot be combined with --audit",
+                              result.stderr)
+
     def test_only_reads_and_initial_exec_allowed(self):
         self.assertEqual(auditor.forbidden(EXEC + '123 openat(AT_FDCWD, "source", O_RDONLY|O_CLOEXEC) = 3\n123 +++ exited with 0 +++'), 0)
 
@@ -55,6 +67,8 @@ class DryRunAuditTests(unittest.TestCase):
                         'openat(AT_FDCWD, "tmp", O_RDWR|O_CREAT, 0600) = -1 EACCES',
                         'openat2(AT_FDCWD, "tmp", {flags=O_TMPFILE|O_RDWR}, 24) = -1 EACCES',
                         'flock(3, LOCK_EX|LOCK_NB) = -1 EAGAIN', 'fcntl(3, F_SETLKW, {}) = 0',
+                        'chmod("source/input.jsonl", 0600) = 0', 'fchmod(3, 0600) = 0',
+                        'utimensat(AT_FDCWD, "source/input.jsonl", NULL, 0) = 0',
                         'clone(child_stack=NULL, flags=0) = 124',
                         'openat(AT_FDCWD, "credential-canary", O_RDONLY) = 3',
                         'execve("/other", [], 0x123) = 0'):

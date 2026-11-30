@@ -5,8 +5,25 @@ message: Instrumentation must skip all arguments and explicitly select only safe
 files:
   - "crates/**/*.rs"
 rule:
-  all:
-    - kind: attribute_item
-    - regex: '\binstrument\b'
-    - not:
-        regex: '\bskip_all\b'
+  kind: attribute_item
+  has:
+    stopBy: end
+    all:
+      - any:
+          - kind: identifier
+          - kind: scoped_identifier
+      - regex: '(^|::\s*)instrument$'
+      - any:
+          - inside:
+              kind: attribute
+          - inside:
+              kind: token_tree
+              inside:
+                kind: attribute
+                regex: '^cfg_attr\s*\('
+      - not:
+          precedes:
+            kind: token_tree
+            has:
+              kind: identifier
+              regex: '^skip_all$'

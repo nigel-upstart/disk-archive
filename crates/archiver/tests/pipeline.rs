@@ -90,6 +90,7 @@ impl Fixture {
             fault: AtomicUsize::new(usize::MAX),
             database: self.work.join("state.sqlite"),
             delay: Duration::ZERO,
+            upload_gate: None,
             verify_delay: Duration::ZERO,
             mutation: None,
         }
@@ -211,6 +212,12 @@ impl ScanEngine for FallbackScanner {
     }
 }
 
+#[derive(Default)]
+struct UploadGate {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
 struct UnitStore {
     objects: Mutex<BTreeMap<String, ExpectedUpload>>,
     puts: AtomicUsize,
@@ -224,6 +231,7 @@ struct UnitStore {
     fault: AtomicUsize,
     database: PathBuf,
     delay: Duration,
+    upload_gate: Option<Arc<UploadGate>>,
     verify_delay: Duration,
     mutation: Option<PathBuf>,
 }
@@ -267,6 +275,10 @@ impl ObjectStore for UnitStore {
             if fault == 0 {
                 cancel.cancel();
                 return Err(StoreError::Cancelled);
+            }
+            if let Some(gate) = &self.upload_gate {
+                gate.entered.notify_one();
+                gate.release.notified().await;
             }
             tokio::time::sleep(self.delay).await;
             self.puts.fetch_add(1, Ordering::SeqCst);
@@ -1050,9 +1062,10 @@ async fn profiled_waiter_drop_preserves_capture_until_ownership_and_bodies_drain
 -> Result<(), Box<dyn std::error::Error>> {
     let fixture = Fixture::new(1)?;
     let output = fixture.base.join("trace.json");
-    let mut delayed = fixture.store();
-    delayed.delay = Duration::from_millis(200);
-    let store = Arc::new(delayed);
+    let gate = Arc::new(UploadGate::default());
+    let mut held = fixture.store();
+    held.upload_gate = Some(gate.clone());
+    let store = Arc::new(held);
     let services = fixture.services(store.clone(), Arc::new(SyntheticScanner))?;
     let counters = services.counters.clone();
     let waiter = tokio::spawn(pipeline::run_profiled(
@@ -1062,12 +1075,7 @@ async fn profiled_waiter_drop_preserves_capture_until_ownership_and_bodies_drain
         CancellationToken::new(),
         disk_archive::profile::Request::Trace(output.clone()),
     ));
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while store.started.load(Ordering::SeqCst) == 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await?;
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified()).await?;
     assert_eq!(tokio::fs::metadata(&output).await?.len(), 0);
     waiter.abort();
     let _ = waiter.await;
@@ -1081,6 +1089,7 @@ async fn profiled_waiter_drop_preserves_capture_until_ownership_and_bodies_drain
         .await,
         Err(Error::Locked)
     ));
+    gate.release.notify_one();
     // The trace is finalized after ownership is released and is written
     // incrementally, so a non-empty file can still be partial. Wait until the
     // detached finish has produced a complete JSON artifact.

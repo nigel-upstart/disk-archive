@@ -10,7 +10,13 @@ import subprocess
 import sys
 import tempfile
 
-MUTATIONS = {"creat", "mkdir", "mkdirat", "unlink", "unlinkat", "rename", "renameat", "renameat2", "rmdir", "truncate", "ftruncate", "symlink", "symlinkat", "link", "linkat"}
+MUTATIONS = {
+    "creat", "mkdir", "mkdirat", "unlink", "unlinkat", "rename", "renameat", "renameat2",
+    "rmdir", "truncate", "ftruncate", "symlink", "symlinkat", "link", "linkat",
+    "chmod", "fchmod", "fchmodat", "fchmodat2", "chown", "lchown", "fchown", "fchownat",
+    "utime", "utimes", "futimesat", "utimensat", "setxattr", "lsetxattr", "fsetxattr",
+    "removexattr", "lremovexattr", "fremovexattr", "setxattrat", "removexattrat",
+}
 RESOURCES = {"socket", "socketpair", "bind", "listen", "connect", "flock", "clone", "clone3", "fork", "vfork"}
 CALL = re.compile(r"^\d+\s+(\w+)\(")
 
@@ -59,7 +65,7 @@ def main() -> None:
         credentials = base / "credential-canary"
         credentials.write_bytes(b"must not load providers")
         trace = base / "syscalls"
-        prefix = ["strace", "-f", "-qq", "-s", "4096", "-e", "trace=%file,%network,%process,flock,fcntl", "-o", str(trace)]
+        prefix = ["strace", "-f", "-qq", "-s", "4096", "-e", "trace=%file,%network,%process,flock,fcntl,ftruncate,fchmod,fchown,fsetxattr,fremovexattr", "-o", str(trace)]
         env = {"PATH": os.defpath, "HOME": str(base),
                "DISK_ARCHIVE_BUCKET": "synthetic-archive", "DISK_ARCHIVE_PREFIX": "synthetic",
                "DISK_ARCHIVE_ROOTS_ALL_FILES": str(root), "DISK_ARCHIVE_WORK_DIR": str(base / "work"),
@@ -72,12 +78,22 @@ def main() -> None:
         if forbidden(trace.read_text()) < 4:
             raise ValueError("real dry-run resource canary was not observed")
         (base / "positive").unlink()
+        # Separately prove that pathname and descriptor metadata mutations are visible.
+        metadata_canary = (
+            "import os; p='source/input.jsonl'; os.chmod(p, 0o600); "
+            "fd=os.open(p, os.O_RDONLY); os.fchmod(fd, 0o600); os.close(fd); os.utime(p, None)"
+        )
+        subprocess.run([*prefix, sys.executable, "-I", "-S", "-c", metadata_canary], cwd=base,
+                       env=env, check=True, capture_output=True, timeout=30)
+        if forbidden(trace.read_text()) != 3:
+            raise ValueError("real dry-run metadata canary was not observed")
         results = []
         for selection in [("--profile-trace", str(base / "trace.json")),
                           ("--profile-heap", str(base / "heap.json")), ("--profile-console",)]:
             completed = subprocess.run([*prefix, str(binary), "--dry-run", *selection], cwd=base,
                                        env=env, capture_output=True, text=True, timeout=30, check=False)
-            if completed.returncode or completed.stderr or "redaction=unknown verification=unknown" not in completed.stdout:
+            if (completed.returncode or completed.stderr
+                    or completed.stdout != "eligible=1 retained=0 redaction=unknown verification=unknown\n"):
                 raise ValueError("real feature-enabled dry-run failed")
             count = forbidden(trace.read_text())
             if count:

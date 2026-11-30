@@ -147,6 +147,7 @@ class CliTests(unittest.TestCase):
                      ("--profile-console",)]:
             result = self.run_cli("--dry-run", *args)
             self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, "eligible=1 retained=0 redaction=unknown verification=unknown\n")
             self.assertEqual(result.stderr, "")
             self.assertFalse(self.work.exists())
             self.assertEqual(set(self.base.iterdir()), directory_entries)
