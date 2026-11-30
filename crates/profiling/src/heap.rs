@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::Write as _;
 use std::mem::ManuallyDrop;
@@ -21,7 +22,7 @@ impl HeapSession {
     /// Start explicitly; never overwrite a previous artifact.
     ///
     /// # Errors
-    /// Rejects an active profiler or an unavailable output.
+    /// Rejects an active profiler, non-Unicode process arguments or an unavailable output.
     pub fn start(path: &Path) -> Result<Self, ProfileError> {
         Self::start_to(private_output(path)?)
     }
@@ -30,8 +31,11 @@ impl HeapSession {
     /// Callers must supply a newly created, empty file open for writing.
     ///
     /// # Errors
-    /// Rejects an active profiler.
+    /// Rejects an active profiler or non-Unicode process arguments.
     pub fn start_to(output: File) -> Result<Self, ProfileError> {
+        // DHAT 0.3.3 constructs its raw in-memory command line with env::args(),
+        // which panics on non-Unicode input before we can sanitize the artifact.
+        supported_arguments(std::env::args_os())?;
         if ACTIVE.swap(true, Ordering::AcqRel) {
             return Err(ProfileError::AlreadyInitialized);
         }
@@ -71,5 +75,28 @@ impl HeapSession {
 impl Drop for HeapSession {
     fn drop(&mut self) {
         let _ = self.finish_inner();
+    }
+}
+
+fn supported_arguments(args: impl IntoIterator<Item = OsString>) -> Result<(), ProfileError> {
+    if args.into_iter().any(|arg| arg.to_str().is_none()) {
+        return Err(ProfileError::UnsupportedArguments);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::ffi::OsStringExt as _;
+
+    use super::{OsString, ProfileError, supported_arguments};
+
+    #[test]
+    fn rejects_non_unicode_before_starting_the_profiler() {
+        assert_eq!(supported_arguments([OsString::from("synthetic")]), Ok(()));
+        assert_eq!(
+            supported_arguments([OsString::from_vec(vec![0xff])]),
+            Err(ProfileError::UnsupportedArguments)
+        );
     }
 }

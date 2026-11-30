@@ -40,8 +40,13 @@ impl Drop for ConsoleSession {
     }
 }
 
-/// Start explicitly from a blocking context inside a Tokio runtime with I/O enabled,
-/// after dry-run. Ignores environment filters and admits only Tokio runtime telemetry.
+/// Start explicitly from a blocking context inside a Tokio runtime with both I/O
+/// and time enabled, after dry-run. Ignores environment filters and admits only
+/// Tokio runtime telemetry.
+///
+/// # Panics
+/// A Tokio runtime without an I/O driver panics during startup. Without a time
+/// driver, the spawned server or aggregator can fail and `finish` reports it.
 ///
 /// # Errors
 /// Fails without `--cfg tokio_unstable`, an available loopback port or a runtime,
@@ -80,6 +85,7 @@ pub fn console() -> Result<ConsoleSession, ProfileError> {
                 | "tokio::sync::mutex"
                 | "tokio::sync::rwlock"
                 | "tokio::time::sleep"
+                | "tokio::time::interval"
                 | "runtime::resource::state_update"
                 | "runtime::resource::async_op::state_update"
                 | "runtime::resource::poll_op"

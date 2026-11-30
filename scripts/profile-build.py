@@ -39,7 +39,7 @@ def main() -> None:
     parser.add_argument("--receipt", type=Path, required=True)
     args = parser.parse_args()
     command = ["cargo", "build", "--locked", "-p", "disk-archive", "--example", "profile-corpus",
-               "--features", args.features, "--message-format=json"]
+               "--features", args.features, "--message-format=json-render-diagnostics"]
     completed = subprocess.run(command, capture_output=True, text=True, check=False)
     if completed.returncode:
         # Compiler diagnostics are source-only; never run a workload during build.

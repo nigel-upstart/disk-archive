@@ -232,6 +232,7 @@ pub async fn run(
 
 /// Run an explicitly selected profiler inside the shielded pipeline owner.
 /// Initialization/export errors never skip any pipeline shutdown barrier.
+/// Console capture requires a Tokio runtime with I/O and time drivers enabled.
 ///
 /// # Errors
 /// Returns pipeline failures first, or a static profiling error after all work drains.

@@ -1,6 +1,7 @@
 use std::fs::{File, OpenOptions};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
@@ -10,6 +11,7 @@ mod budget;
 use budget::{BoundedLayer, Budget};
 
 const MAX_TRACE_BYTES: usize = 16 * 1_048_576;
+static TRACE_ATTEMPTED: AtomicBool = AtomicBool::new(false);
 
 /// Static errors; never carry output paths, SDK errors or configuration values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -20,6 +22,8 @@ pub enum ProfileError {
     AlreadyInitialized,
     /// Trace exceeded its hard in-memory bound or was malformed.
     Budget,
+    /// The heap exporter cannot read a non-Unicode process argument.
+    UnsupportedArguments,
     /// Console requires an explicitly unstable Tokio build.
     TokioUnstableRequired,
 }
@@ -30,6 +34,7 @@ impl std::fmt::Display for ProfileError {
             Self::Output => "profiling output unavailable",
             Self::AlreadyInitialized => "profiling already initialized",
             Self::Budget => "profiling trace budget or format rejected",
+            Self::UnsupportedArguments => "heap profiling requires Unicode process arguments",
             Self::TokioUnstableRequired => "console requires RUSTFLAGS=--cfg tokio_unstable",
         })
     }
@@ -95,6 +100,11 @@ impl Session {
     /// # Errors
     /// Rejects an existing global subscriber.
     pub fn trace_to(output: File) -> Result<Self, ProfileError> {
+        // Building a second Chrome layer replaces the calling thread's sender
+        // even before subscriber installation. The global subscriber is one-shot.
+        if TRACE_ATTEMPTED.swap(true, Ordering::AcqRel) {
+            return Err(ProfileError::AlreadyInitialized);
+        }
         let buffer = BoundedWriter::default();
         let (layer, guard) = tracing_chrome::ChromeLayerBuilder::new()
             .writer(buffer.clone())

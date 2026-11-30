@@ -4,7 +4,7 @@
 use std::future::Future as _;
 use std::task::{Context, Poll, Waker};
 
-use disk_archive_profiling::{Session, Stage, stage, work};
+use disk_archive_profiling::{ProfileError, Session, Stage, stage, work};
 
 #[test]
 fn trace_is_valid_and_excludes_inputs_sdk_events_and_thread_names()
@@ -12,6 +12,11 @@ fn trace_is_valid_and_excludes_inputs_sdk_events_and_thread_names()
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("trace.json");
     let session = Session::trace(&path)?;
+    assert!(matches!(
+        Session::trace(&directory.path().join("second.json")),
+        Err(ProfileError::AlreadyInitialized)
+    ));
+    work(Stage::State, 45, || ());
     let plant = "SYNTHETIC-PRIVATE-TRACE-CANARY-7281";
     let thread = std::thread::Builder::new()
         .name(plant.into())
@@ -54,6 +59,11 @@ fn trace_is_valid_and_excludes_inputs_sdk_events_and_thread_names()
                 .and_then(|v| v.get("file_id"))
                 .is_some_and(|v| v == 42)
     }));
+    assert!(
+        events
+            .iter()
+            .any(|v| v.get("name").is_some_and(|v| v == "state"))
+    );
     let upload_phases = events
         .iter()
         .filter(|v| v.get("name").is_some_and(|v| v == "upload"))
