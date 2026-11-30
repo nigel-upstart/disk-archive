@@ -16,25 +16,18 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-24.04
-    # Cold native C++/SDK builds plus coverage and real syscall/comparison audits
-    # exceeded 60 minutes; retain every gate and budget the complete cold path.
+    # Keep the cold-build budget; every gate also runs on warm cache hits.
     timeout-minutes: 120
     env:
       CARGO_BUILD_JOBS: '4'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_STRIP: debuginfo
       VECTORSCAN_OFFLINE: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
-      # Two cold target dirs plus a ~5 GB cache archive exhausted the runner disk
-      # (cache save failed: tar short write), so every run rebuilt from scratch.
-      # Delete large preinstalled toolchains this workflow never uses.
-      - name: Free runner disk space
-        run: |
-          df -h /
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
-          df -h /
       - name: Install native scanner prerequisites
         run: sudo apt-get update && sudo apt-get install -y build-essential cmake libboost-dev ragel pkg-config strace
       - name: Install pinned workspace Rust
@@ -52,24 +45,23 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
         with:
-          key: native-v2-${{ runner.os }}-${{ runner.arch }}-workspace-debug-coverage-${{ github.ref }}-${{ steps.workspace-native.outputs.digest }}-${{ steps.workspace-native.outputs.native }}-${{ hashFiles('Cargo.toml', 'rust-toolchain.toml', 'mise.toml', 'crates/scanner/Cargo.toml', '**/build.rs', '**/CMakeLists.txt', 'scripts/ci-cache-native.py', 'scripts/ci-cache-key.sh', '.github/workflows/ci.yml') }}-${{ hashFiles('Cargo.lock') }}
+          key: native-v3-${{ runner.os }}-${{ runner.arch }}-workspace-debug-coverage-${{ github.ref }}-${{ steps.workspace-native.outputs.digest }}-${{ steps.workspace-native.outputs.native }}-${{ hashFiles('**/Cargo.toml', 'rust-toolchain.toml', 'mise.toml', '**/build.rs', '**/CMakeLists.txt', 'scripts/ci-cache-native.py', 'scripts/ci-cache-key.sh', 'scripts/coverage-rustc.sh') }}-${{ hashFiles('Cargo.lock') }}
           # Reuse across Rust-only lock churn only on this ref or reviewed main.
-          # Compiler/CPU/profile/flags, native closure and build inputs stay exact.
+          # Compiler/profile/flags, native closure and build inputs stay exact.
           restore-keys: |
-            native-v2-${{ runner.os }}-${{ runner.arch }}-workspace-debug-coverage-${{ github.ref }}-${{ steps.workspace-native.outputs.digest }}-${{ steps.workspace-native.outputs.native }}-${{ hashFiles('Cargo.toml', 'rust-toolchain.toml', 'mise.toml', 'crates/scanner/Cargo.toml', '**/build.rs', '**/CMakeLists.txt', 'scripts/ci-cache-native.py', 'scripts/ci-cache-key.sh', '.github/workflows/ci.yml') }}-
-            native-v2-${{ runner.os }}-${{ runner.arch }}-workspace-debug-coverage-refs/heads/main-${{ steps.workspace-native.outputs.digest }}-${{ steps.workspace-native.outputs.native }}-${{ hashFiles('Cargo.toml', 'rust-toolchain.toml', 'mise.toml', 'crates/scanner/Cargo.toml', '**/build.rs', '**/CMakeLists.txt', 'scripts/ci-cache-native.py', 'scripts/ci-cache-key.sh', '.github/workflows/ci.yml') }}-
+            native-v3-${{ runner.os }}-${{ runner.arch }}-workspace-debug-coverage-${{ github.ref }}-${{ steps.workspace-native.outputs.digest }}-${{ steps.workspace-native.outputs.native }}-${{ hashFiles('**/Cargo.toml', 'rust-toolchain.toml', 'mise.toml', '**/build.rs', '**/CMakeLists.txt', 'scripts/ci-cache-native.py', 'scripts/ci-cache-key.sh', 'scripts/coverage-rustc.sh') }}-
+            native-v3-${{ runner.os }}-${{ runner.arch }}-workspace-debug-coverage-refs/heads/main-${{ steps.workspace-native.outputs.digest }}-${{ steps.workspace-native.outputs.native }}-${{ hashFiles('**/Cargo.toml', 'rust-toolchain.toml', 'mise.toml', '**/build.rs', '**/CMakeLists.txt', 'scripts/ci-cache-native.py', 'scripts/ci-cache-key.sh', 'scripts/coverage-rustc.sh') }}-
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
+            ~/.cargo/registry/src
             ~/.cargo/git/db
+            ~/.cargo/git/checkouts
             target/debug/.fingerprint
             target/debug/build
             target/debug/deps
-            target/llvm-cov-target/debug/.fingerprint
-            target/llvm-cov-target/debug/build
-            target/llvm-cov-target/debug/deps
+            !target/debug/build/kingfisher-vectorscan-sys-*/out/build
             !**/*.log
-            !**/build/**/output
             !**/build/**/stderr
       - run: task check
       - run: task ci:secrets

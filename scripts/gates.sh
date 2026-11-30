@@ -27,10 +27,7 @@ test)
 	python3 -B bench/check.py
 	;;
 coverage)
-	cargo llvm-cov --workspace --all-features --locked --no-report
-	# Exercise the actual collector under instrumentation rather than excluding it.
-	python3 -B bench/check.py --coverage
-	cargo llvm-cov report --fail-under-lines 90 --ignore-filename-regex 'crates/archiver/src/main.rs' --lcov --output-path target/coverage.lcov
+	python3 -B scripts/coverage.py
 	;;
 supply-chain)
 	python3 scripts/policy.py workspace

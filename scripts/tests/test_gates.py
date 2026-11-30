@@ -28,6 +28,28 @@ def isolated_git_environment():
     return {key: value for key, value in os.environ.items() if key not in names}
 
 
+class PortableCacheTests(unittest.TestCase):
+    def graph(self):
+        return {"packages": [{"id": name, "name": name, "version": "0.1.4"} for name in
+                             ("kingfisher-vectorscan", "kingfisher-vectorscan-sys")],
+                "resolve": {"nodes": [{"id": name, "features": ["build-from-source"]} for name in
+                                      ("kingfisher-vectorscan", "kingfisher-vectorscan-sys")]}}
+
+    def test_generic_source_recipe_is_portable_but_overrides_are_not(self):
+        self.assertTrue(cache_native.portable_workspace(self.graph(), {}))
+        for key in ("RUSTFLAGS", "CFLAGS", "CXXFLAGS", "CC", "CXX", "HYPERSCAN_ROOT", "CMAKE_TOOLCHAIN_FILE"):
+            with self.subTest(key=key):
+                self.assertFalse(cache_native.portable_workspace(self.graph(), {key: "custom"}))
+        for feature in ("cpu_native", "simd_specialization", "asan", "future"):
+            graph = self.graph()
+            graph["resolve"]["nodes"][0]["features"].append(feature)
+            self.assertFalse(cache_native.portable_workspace(graph, {}))
+        graph = self.graph()
+        graph["packages"][0]["version"] = "0.1.5"
+        self.assertFalse(cache_native.portable_workspace(graph, {}))
+        self.assertFalse(cache_native.portable_workspace({"packages": [], "resolve": {"nodes": []}}, {}))
+
+
 class PolicyTests(unittest.TestCase):
     def test_dotenv_literals_and_comments(self):
         self.assertEqual(policy.dotenv_values("# comment\nexport KEY='synthetic value' # note\nOTHER=literal # note\nEMPTY="), ["synthetic value", "literal"])
@@ -177,7 +199,7 @@ class CacheKeyTests(unittest.TestCase):
                 self.assertIn("hashFiles(", line)
                 self.assertNotIn("Cargo.lock", line)
                 self.assertIn("CMakeLists.txt", line)
-                self.assertIn("crates/scanner/Cargo.toml", line)
+                self.assertTrue("crates/scanner/Cargo.toml" in line or "'**/Cargo.toml'" in line)
 
     def test_sdk_reclamation_is_hosted_linux_only_and_has_fixed_roots(self):
         script = (ROOT / "scripts/ci-cache-key.sh").read_text()
@@ -217,7 +239,10 @@ class CacheKeyTests(unittest.TestCase):
                                    env={**environment, **case}, cwd=root, check=True)
                     self.assertFalse(calls.exists())
             threshold = 16 * 1024 * 1024
-            for mode, free, status, deletes in [("workspace", threshold, 0, True),
+            for mode, free, status, deletes in [("workspace", threshold, 0, False),
+                                                   ("workspace", 12 * 1024 * 1024, 0, False),
+                                                   ("workspace", 12 * 1024 * 1024 - 1, 0, True),
+                                                   ("workspace", threshold, 1, True),
                                                    ("fuzz", threshold, 0, True),
                                                    ("perf", threshold, 0, False),
                                                    ("perf", threshold - 1, 0, True),
@@ -295,7 +320,7 @@ class AuditBuildTests(unittest.TestCase):
         runner = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(runner)
         completed = subprocess.CompletedProcess([], status, "\n".join(json.dumps(message) for message in messages))
-        expected = self.GRAPH if audit else ["build", "-p", "disk-archive", "--bin", "disk-archive", "--locked", "--message-format=json"]
+        expected = self.GRAPH if audit else ["build", "--workspace", "--all-features", "--bins", "--locked", "--message-format=json"]
         with patch.object(runner.sys, "argv", ["run.py", *(["--audit"] if audit else [])]), patch.object(runner.subprocess, "run", return_value=completed) as run:
             try:
                 runner.main()
@@ -341,7 +366,7 @@ class AuditBuildTests(unittest.TestCase):
             with self.subTest(messages=messages, status=status), self.assertRaises(RuntimeError):
                 self.archiver_run(messages, status)
 
-    def test_regular_cli_build_graph_is_preserved(self):
+    def test_regular_cli_uses_workspace_feature_union(self):
         good = self.artifact("disk-archive", kind="bin")
         calls = self.archiver_run([good], audit=False)
         self.assertEqual(len(calls), 3)
