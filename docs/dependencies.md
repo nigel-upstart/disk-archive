@@ -157,24 +157,47 @@ behavior and duplicated crypto providers must not arrive through transitive defa
 
 CI uses actions/cache v6.1.0 at
 55cc8345863c7cc4c66a329aec7e433d2d1c52a9 (upstream release checked with gh).
-Exact keys include OS/architecture, ref, compiler/native-tool/CPU fingerprint,
-workspace or nightly-ASan profile, lockfile, toolchain/manifest and native build
-inputs. A fallback may omit only the final full-lock digest: compiler, native
-closure (locked Vectorscan/sys and all recursive build dependencies, including
-checksums/git identities), CPU, flags, profile and native manifests/build scripts
-remain identical. Restore prefixes name only the current ref and reviewed main;
+Exact keys include OS/architecture, ref, compiler/native-tool fingerprint,
+workspace or nightly-ASan profile, lockfile, toolchain/manifests and native build
+inputs. Workspace v3 permits cross-CPU reuse only for Vectorscan/sys 0.1.4 with
+exactly `build-from-source`: that recipe disables CPU-native/SIMD specialization
+and builds generic SSE4.2/NEON code. Custom compiler/flag overrides or other
+features/versions retain the CPU fingerprint; perf and nightly/ASan always retain
+it. A fallback may omit only the final full-lock digest: compiler, native closure
+(locked Vectorscan/sys and all recursive build dependencies, including checksums/
+git identities), flags, profile and native manifests/build scripts remain identical. Restore prefixes name only the current ref and reviewed main;
 no arbitrary feature/PR ref can supply a fallback. Fork PRs neither restore nor
 save. Native closure ambiguity/missing identities fail instead of broadening keys.
 Rust-only lock churn can reuse native artifacts; all Rust fingerprints and gates
-still run. Workspace debug/coverage and nightly ASan remain separate.
+still run. Workflow-only edits no longer invalidate workspace builds. Workspace
+and nightly ASan remain separate.
 
-Only registry archives/index, public dependency git databases and selected
-compiled dependency/native directories are cached. Runtime fixture/log/trace/
-SBOM/credential directories and generated fuzz corpora are excluded; build log
-files are excluded too. Nightly fuzz artifacts use a separate key and paths.
-Every hit still runs unchanged gates. A hit is reuse evidence, not a fresh build
+Only registry archives/index/sources, public dependency git databases/checkouts
+and selected compiled dependency/native directories are cached. Preserving source
+mtimes avoids recompiling C++ after every extraction. The workspace cache retains
+Cargo build-script stdout (`output`) because Cargo reads its directives to decide
+freshness and locate link inputs. Vectorscan CMake intermediates, build stderr/log
+files, runtime fixtures/logs/traces/SBOMs/credentials and fuzz corpora are excluded.
+Nightly fuzz artifacts use a separate key and paths.
+Every hit still runs all gates. A hit is reuse evidence, not a fresh build
 or runtime-performance measurement; retain the first uncached CI result as cold
 build proof. This saves native rebuild time, not scanner runtime.
+
+`task check` uses line-table debug information for workspace code and no dependency
+DWARF, retaining Rust debug assertions/overflow checks. The pinned Vectorscan build
+script compiles the same bundled C++ with its optimized MinSizeRel recipe so repeated
+full-catalog initialization is not CPU-bound on unoptimized native code. CI disables
+incremental builds and strips debug symbols, not LLVM coverage counters/maps. CLI,
+parity, fixture export and collector builds use the same all-feature
+workspace graph. Coverage uses Cargo's separate build directory support to share
+third-party Rust/native artifacts, while `RUSTC_WORKSPACE_WRAPPER` gives instrumented
+workspace artifacts distinct hashes. It still runs the full instrumented test suite
+and actual collector. Each invocation has a fresh temporary profile/report directory;
+only current Cargo-selected workspace executables enter the report. Fresh test and
+collector profiles, the collector's source in LCOV, and the unchanged 90% line gate
+are mandatory. Temporary coverage files are removed on success or failure. Production
+Verus proofs, all semantic mutations, cfg-divergence controls, ordinary nextest/doc/
+Python tests and golden parity remain mandatory; no result is memoized.
 
 ## Required production admission evidence
 

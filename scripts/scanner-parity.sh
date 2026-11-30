@@ -28,5 +28,16 @@ if hashlib.sha256(Path(sys.argv[1]).read_bytes()).hexdigest() != sys.argv[2]:
     raise SystemExit('pinned comparison archive checksum mismatch')
 PY
 tar -xzf "$archive" -C target/scanner-tools trufflehog
-cargo run -p disk-archive-scanner --example export_fixtures --locked
+# Build with the same workspace feature union as check; a narrow run rebuilds native code.
+python3 - <<'PY'
+import json
+import subprocess
+built = subprocess.run(['cargo', 'build', '--workspace', '--all-features', '--example', 'export_fixtures',
+                        '--locked', '--message-format=json-render-diagnostics'], stdout=subprocess.PIPE, text=True, check=True)
+binaries = [item['executable'] for line in built.stdout.splitlines() if
+            (item := json.loads(line)).get('reason') == 'compiler-artifact' and item.get('executable')
+            and item['target']['name'] == 'export_fixtures' and item['target']['kind'] == ['example']]
+binary, = binaries
+subprocess.run([binary], check=True)
+PY
 python3 scripts/scanner-parity.py "${PWD}/target/scanner-tools/trufflehog"

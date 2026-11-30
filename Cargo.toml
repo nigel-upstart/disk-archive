@@ -18,10 +18,19 @@ s3-mock-server = { path = "vendor/transfer-manager/s3-mock-server" }
 [patch.crates-io]
 aws-smithy-dns = { path = "vendor/aws-smithy-dns" }
 
-# The generated S3 service is exceptionally large; omit dependency debug symbols
-# while retaining workspace-package debug/coverage information.
-[profile.dev.package.aws-sdk-s3]
+# Keep line mappings for own code/coverage, not multi-gigabyte dependency DWARF.
+# This changes neither debug assertions nor overflow checks. Release is unchanged.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
 debug = 0
+
+# The pinned build script maps "s" to Vectorscan's native MinSizeRel recipe.
+# Full-catalog checks initialize the same source-built scanner repeatedly; avoid
+# spending minutes in unoptimized C++ and keep the native library/cache small.
+[profile.dev.package.kingfisher-vectorscan-sys]
+opt-level = "s"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

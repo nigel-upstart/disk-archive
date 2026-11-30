@@ -54,11 +54,21 @@ tasks:
     cmds:
       - task: doctor
       - task: hook:commit
+      - task: check:gates
+  check:gates:
+    internal: true
+    deps: [check:runtime, check:evidence]
+  check:runtime:
+    internal: true
+    cmds:
       - task: test
       - task: coverage
+      - task: parity
+  check:evidence:
+    internal: true
+    cmds:
       - task: supply-chain
       - task: verify
-      - task: parity
       - task: sbom
   ci:secrets:
     cmds: ['{{.QUIET}} bash scripts/gates.sh ci-secrets']

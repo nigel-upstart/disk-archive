@@ -44,7 +44,7 @@ def main():
         subprocess.run([sys.executable, "-B", str(TESTS / "audit_processes.py"),
                         "--binary", binary], cwd=ROOT, check=True)
     else:
-        binary = executable(["build", "-p", "disk-archive", "--bin", "disk-archive", "--locked"], "disk-archive")
+        binary = executable(["build", "--workspace", "--all-features", "--bins", "--locked"], "disk-archive")
         subprocess.run([sys.executable, "-B", str(TESTS / "cli.py"),
                         "--binary", binary], cwd=ROOT, check=True)
         subprocess.run([sys.executable, "-B", str(TESTS / "audit_processes.py"),
