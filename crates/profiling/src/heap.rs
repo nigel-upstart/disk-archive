@@ -23,7 +23,15 @@ impl HeapSession {
     /// # Errors
     /// Rejects an active profiler or an unavailable output.
     pub fn start(path: &Path) -> Result<Self, ProfileError> {
-        let output = private_output(path)?;
+        Self::start_to(private_output(path)?)
+    }
+
+    /// Start using a private output opened relative to a validated directory.
+    /// Callers must supply a newly created, empty file open for writing.
+    ///
+    /// # Errors
+    /// Rejects an active profiler.
+    pub fn start_to(output: File) -> Result<Self, ProfileError> {
         if ACTIVE.swap(true, Ordering::AcqRel) {
             return Err(ProfileError::AlreadyInitialized);
         }

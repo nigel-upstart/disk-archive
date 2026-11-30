@@ -30,7 +30,7 @@ class DarwinLauncherTests(unittest.TestCase):
             driver = root / "synthetic-driver.py"
             driver.write_text("#!" + sys.executable + "\n" + '''import json, pathlib, sys
 output = pathlib.Path(sys.argv[2])
-(output / 'run.json').write_text(json.dumps(dict(schema=1,files=32,deleted=32,retained=0,rules=488,verified_downloads=32,process_spawns=0,peak_temp_bytes=1)))
+(output / 'run.json').write_text(json.dumps(dict(schema=1,files=32,deleted=32,retained=0,rules=502,verified_downloads=32,process_spawns=0,peak_temp_bytes=1)))
 ''')
             driver.chmod(0o700)
             (scripts / "profile-build.py").write_text("print(" + repr(str(driver)) + ")\n")

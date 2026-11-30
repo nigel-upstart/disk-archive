@@ -20,6 +20,8 @@ console = [
   "dep:console-subscriber",
   "dep:console-api",
   "dep:tokio",
+  "dep:tokio-stream",
+  "dep:tonic",
 ]
 
 [dependencies]
@@ -38,7 +40,19 @@ console-subscriber = { version = "=0.5.0", default-features = false, optional = 
 console-api = { version = "=0.9.0", default-features = false, features = [
   "transport",
 ], optional = true }
-tokio = { version = "=1.54.1", features = ["rt", "tracing"], optional = true }
+tokio = { version = "=1.54.1", features = [
+  "macros",
+  "net",
+  "rt",
+  "tracing",
+], optional = true }
+tokio-stream = { version = "=0.1.19", default-features = false, features = [
+  "net",
+], optional = true }
+tonic = { version = "=0.14.6", default-features = false, features = [
+  "router",
+  "server",
+], optional = true }
 
 [dev-dependencies]
 tempfile = "=3.27.0"

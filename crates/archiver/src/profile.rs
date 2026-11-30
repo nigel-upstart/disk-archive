@@ -1,6 +1,8 @@
 //! Explicit, feature-gated diagnostics. No environment filters or automatic initialization.
 
 #[cfg(feature = "profiling")]
+mod destination;
+#[cfg(feature = "profiling")]
 pub(crate) use disk_archive_profiling::{Stage, stage, work};
 
 #[cfg(not(feature = "profiling"))]
@@ -74,12 +76,19 @@ pub(crate) enum Capture {
 
 #[cfg(feature = "profiling")]
 impl Capture {
-    pub(crate) fn start(request: Request) -> Result<Self, disk_archive_profiling::ProfileError> {
+    pub(crate) fn start(
+        request: Request,
+        config: &disk_archive_core::config::Config,
+    ) -> Result<Self, disk_archive_profiling::ProfileError> {
         match request {
-            Request::Trace(path) => disk_archive_profiling::Session::trace(&path).map(Self::Trace),
+            Request::Trace(path) => {
+                disk_archive_profiling::Session::trace_to(destination::open(&path, config)?)
+                    .map(Self::Trace)
+            }
             #[cfg(feature = "profiling-heap")]
             Request::Heap(path) => {
-                disk_archive_profiling::HeapSession::start(&path).map(Self::Heap)
+                disk_archive_profiling::HeapSession::start_to(destination::open(&path, config)?)
+                    .map(Self::Heap)
             }
             #[cfg(feature = "profiling-console")]
             Request::Console => disk_archive_profiling::console().map(Self::Console),

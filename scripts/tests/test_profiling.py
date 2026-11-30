@@ -54,7 +54,7 @@ class ProfileTests(unittest.TestCase):
             self.check("console", {"schema": 1, "tasks": 2, "polls": 3, "dropped_events": 0, "raw_task": "unsafe"})
 
     def test_pipeline_receipt_requires_actual_full_corpus(self):
-        receipt = dict(schema=1, files=32, deleted=32, retained=0, rules=488,
+        receipt = dict(schema=1, files=32, deleted=32, retained=0, rules=502,
                        verified_downloads=32, process_spawns=0, peak_temp_bytes=1234)
         self.check("run", receipt)
         for field in ("deleted", "rules", "verified_downloads", "peak_temp_bytes"):

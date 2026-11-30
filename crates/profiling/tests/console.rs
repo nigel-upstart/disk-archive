@@ -20,20 +20,14 @@ fn console_serves_only_loopback_and_stops_explicitly() -> Result<(), Box<dyn std
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
+    let session = {
+        let _entered = runtime.enter();
+        disk_archive_profiling::console()?
+    };
     runtime.block_on(async {
-        let session = disk_archive_profiling::console()?;
-        let connection = tokio::time::timeout(std::time::Duration::from_secs(3), async {
-            loop {
-                if let Ok(connection) =
-                    tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, 6669)).await
-                {
-                    break connection;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await?;
-        drop(connection);
+        let addr = (std::net::Ipv4Addr::LOCALHOST, 6669);
+        // Successful initialization means the actual port is listening already.
+        drop(tokio::net::TcpStream::connect(addr).await?);
         let task = tokio::spawn(async {
             tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
         });
@@ -45,6 +39,7 @@ fn console_serves_only_loopback_and_stops_explicitly() -> Result<(), Box<dyn std
         assert!(observation.tasks > 0);
         assert!(observation.polls > 0);
         finished?;
+        assert!(tokio::net::TcpStream::connect(addr).await.is_err());
         Ok::<(), Box<dyn std::error::Error>>(())
     })
 }

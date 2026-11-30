@@ -1,16 +1,21 @@
 mod observation;
 pub use observation::{ConsoleObservation, observe_console};
 
+use std::future::pending;
+use std::net::{Ipv4Addr, TcpListener};
+use std::time::Duration;
+
 use super::ProfileError;
+use tokio_stream::wrappers::TcpListenerStream;
 use tracing_subscriber::{Layer as _, layer::SubscriberExt as _};
 
-/// Loopback-only console server. Dropping the guard aborts the server task.
+/// Loopback-only console server. Dropping the guard aborts both supervised futures.
 pub struct ConsoleSession {
     task: Option<tokio::task::JoinHandle<Result<(), ProfileError>>>,
 }
 
 impl ConsoleSession {
-    /// Stop serving and report a prior server/bind failure.
+    /// Stop serving and report a prior server or aggregator failure.
     ///
     /// # Errors
     /// Returns a static error if the server failed before shutdown.
@@ -35,22 +40,29 @@ impl Drop for ConsoleSession {
     }
 }
 
-/// Start explicitly inside a runtime, after dry-run. Ignores all environment
-/// filters and admits only Tokio runtime telemetry, never SDK/app body events.
+/// Start explicitly from a blocking context inside a Tokio runtime with I/O enabled,
+/// after dry-run. Ignores environment filters and admits only Tokio runtime telemetry.
 ///
 /// # Errors
-/// Fails clearly without `--cfg tokio_unstable`, without a runtime or when a
-/// subscriber is already installed. Bind/serve errors are exposed by `finish`.
+/// Fails without `--cfg tokio_unstable`, an available loopback port or a runtime,
+/// or when a subscriber is already installed.
 pub fn console() -> Result<ConsoleSession, ProfileError> {
     if !cfg!(tokio_unstable) {
         return Err(ProfileError::TokioUnstableRequired);
     }
     let handle = tokio::runtime::Handle::try_current().map_err(|_| ProfileError::Output)?;
+    // Bind the actual listener before declaring initialization successful. Keep it
+    // open through serving so there is no probe/rebind race before destructive work.
+    let listener =
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 6669)).map_err(|_| ProfileError::Output)?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|_| ProfileError::Output)?;
+    let listener = tokio::net::TcpListener::from_std(listener).map_err(|_| ProfileError::Output)?;
     let (layer, server) = console_subscriber::ConsoleLayer::builder()
-        .server_addr(std::net::SocketAddr::from(([127, 0, 0, 1], 6669)))
         .event_buffer_capacity(4096)
         .client_buffer_capacity(256)
-        .retention(std::time::Duration::from_secs(30))
+        .retention(Duration::from_secs(30))
         .enable_self_trace(false)
         .build();
     let layer = layer.with_filter(tracing_subscriber::filter::filter_fn(|metadata| {
@@ -75,9 +87,19 @@ pub fn console() -> Result<ConsoleSession, ProfileError> {
     }));
     tracing::subscriber::set_global_default(tracing_subscriber::registry().with(layer))
         .map_err(|_| ProfileError::AlreadyInitialized)?;
-    Ok(ConsoleSession {
-        task: Some(
-            handle.spawn(async move { server.serve().await.map_err(|_| ProfileError::Output) }),
-        ),
-    })
+    let parts = server.into_parts();
+    let task = handle.spawn(async move {
+        // Own the listener and aggregator futures together. Server::serve would
+        // spawn them internally and detach both when the wrapper is cancelled.
+        let serve = tonic::transport::Server::builder()
+            .max_connection_age(Duration::from_secs(30))
+            .max_connection_age_grace(Duration::from_secs(1))
+            .add_service(parts.instrument_server)
+            .serve_with_incoming_shutdown(TcpListenerStream::new(listener), pending());
+        tokio::select! {
+            result = Box::pin(serve) => result.map_err(|_| ProfileError::Output),
+            () = Box::pin(parts.aggregator.run()) => Err(ProfileError::Output),
+        }
+    });
+    Ok(ConsoleSession { task: Some(task) })
 }

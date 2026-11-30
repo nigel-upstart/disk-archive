@@ -86,7 +86,15 @@ impl Session {
     /// # Errors
     /// Rejects output errors and an existing global subscriber.
     pub fn trace(path: &Path) -> Result<Self, ProfileError> {
-        let output = private_output(path)?;
+        Self::trace_to(private_output(path)?)
+    }
+
+    /// Start a trace using a private output opened relative to a validated directory.
+    /// Callers must supply a newly created, empty file open for writing.
+    ///
+    /// # Errors
+    /// Rejects an existing global subscriber.
+    pub fn trace_to(output: File) -> Result<Self, ProfileError> {
         let buffer = BoundedWriter::default();
         let (layer, guard) = tracing_chrome::ChromeLayerBuilder::new()
             .writer(buffer.clone())

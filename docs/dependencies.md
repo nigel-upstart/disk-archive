@@ -1,6 +1,6 @@
 # Dependency and toolchain policy
 
-**Owner:** Maintainers · **Status:** Active · **Last updated:** 2026-10-23
+**Owner:** Maintainers · **Status:** Active · **Last updated:** 2026-11-25
 **Links:** [crypto/native ADR](adr/006-crypto-provider.md), [scanner ADR](adr/005-scanner.md)
 
 Prefer registry dependencies with a committed lockfile. Git dependencies require a full immutable
@@ -14,12 +14,11 @@ not automatically trustworthy: review upstream changes and advisories before upg
 | Dependency | Upstream | Revision | Scope |
 | --- | --- | --- | --- |
 | AWS S3 transfer manager + synthetic mock | https://github.com/awslabs/aws-s3-transfer-manager-rs | `dc391970cd36e0d6d6ed044dcb3351b26131e9be` | Preview 0.3.1; Apache-2.0; manifest-only audited local patch |
-| Kingfisher scanner/core/rules | https://github.com/mongodb/kingfisher | `c0a65103432434b2e4f502d519ed25566faa282e` | `crates/scanner` integration under validation; scanner 2.0.0, core 1.0.4, rules 2.0.0; no validator features |
+| Kingfisher scanner/core/rules | https://github.com/mongodb/kingfisher | `98b67a0211b9818169cb0c3923619c00dd95c98b` | v2.20.0; scanner 4.1.0, core 2.1.0, rules 3.3.0; built-in detection only; #34 |
 
-The spike locks registry transitive packages, including published Vectorscan/sys 0.1.1. Kingfisher
-scanner/core use Apache-2.0; rules declare Apache-2.0 AND MIT. Audit the full graph and embedded
-catalog notices before production adoption. Changes to detection catalogs require planted/benign
-corpus comparison, not only compilation. The transfer manager revision above is admitted only with the exact root path patches and
+The scanner uses source-built Vectorscan/sys 0.1.4. The workspace and fuzz graphs select no
+Kingfisher scanner features and only `__scanner-internals` for rules. Catalog updates require
+planted and benign corpus comparison. The transfer manager revision above is admitted only with the exact root path patches and
 source-hash receipt in `vendor/transfer-manager/provenance.json`. Its original source, license and
 notice are retained; no Rust source is modified. The workspace manifest removes omitted auxiliary
 members and disables aws-config defaults while retaining HTTPS, Tokio and SSO. The resolved graph
@@ -41,8 +40,8 @@ is SHA-256 `3aec766384ece7e3e9ac462683a81a0c3803a1169900e071355d33c194d71fab`;
 are retained. Policy pins the receipt and exact path override; it rejects source, patch,
 receipt, extra-file and symlink changes. Upgrade tracking belongs to issue 5: check monthly
 for an upstream Smithy release supporting patched Hickory and remove this patch when available.
-Exact duplicate-API and foldhash-Zlib allowances in deny.toml expire 2026-11-21; these are
-not vulnerability waivers. The macOS-only core-foundation duplicate is required by Hickory's
+Exact duplicate-API and foldhash-Zlib allowances in deny.toml expire 2027-02-23.
+The macOS-only core-foundation duplicate is required by Hickory's
 system-configuration DNS integration versus rustls-native-certs' security-framework ABI.
 
 ## Optional profiling admission (issue 8)
@@ -50,8 +49,10 @@ system-configuration DNS integration versus rustls-native-certs' security-framew
 Registry pins checked with `cargo info` on 2026-10-21 (console-api rechecked 2026-10-24):
 tracing 0.1.44 (MIT), tracing-subscriber
 0.3.23 (MIT), tracing-chrome 0.7.2 (MIT, thoren-d/tracing-chrome), console-subscriber 0.5.0
-and console-api 0.9.0 (MIT, tokio-rs/console), DHAT 0.3.3 (MIT OR Apache-2.0, nnethercote/dhat-rs). They are optional,
-exact-pinned with locked transitive checksums; default normal application/helper trees must
+and console-api 0.9.0 (MIT, tokio-rs/console), DHAT 0.3.3 (MIT OR Apache-2.0, nnethercote/dhat-rs).
+The console owns its listener and uses two already-resolved crates directly: Tonic 0.14.6 (MIT,
+hyperium/tonic) with the server and router features only, and tokio-stream 0.1.19 (MIT,
+tokio-rs/tokio) with net support. They are optional, exact-pinned with locked transitive checksums; default normal application/helper trees must
 exclude all exporters, subscribers and DHAT. The helper itself has zero default dependencies.
 Console defaults/environment filtering and tracing-subscriber formatting/environment features
 are disabled at direct declarations; no runtime environment filter is installed even if a
@@ -66,13 +67,15 @@ No optional library enters the dependency-free verified kernel.
 Review these pins monthly for advisories and exporter behavior; rerun planted-input/thread-name
 privacy controls, DHAT memory-export/command-line sanitization tests and default-tree checks.
 The memory-export API is public but marked testing-only upstream; its finish-once behavior is
-explicitly tested. A narrow miniz_oxide 0.8.9 duplicate allowance expires 2026-11-21: optional
+explicitly tested. A narrow miniz_oxide 0.8.9 duplicate allowance expires 2027-02-23: optional
 DHAT/backtrace uses object decompression's 0.8 API while the current gzip compressor uses 0.9. This is not an
 advisory waiver. Cargo-deny advisories/licenses/sources/bans passed on the initial optional graph.
 The integrated graph additionally needs rustc-hash 1.1.0 for pinned DHAT versus native catalog
 rustc-hash 2.1.3; that exact duplicate-API exception has the same owner/issue/expiry and is not an
-advisory waiver. The integrated root and fuzz graphs pass all four cargo-deny gates with these
-narrow exceptions; all-member SBOM validation still awaits the full gate.
+advisory waiver. The separately tracked [RUSTSEC-2026-0542](https://rustsec.org/advisories/RUSTSEC-2026-0542)
+maintenance exception expires 2027-02-23: `humantime` is present only through optional
+`console-subscriber`, whose environment parsing we never call. There is no patched release;
+recheck upstream under issue #8 and remove the exception when the dependency is removed.
 
 Optional caller-side tools live only in `mise.profiling.toml`: samply 0.13.1 (mstange/samply),
 flamegraph 0.6.14 (flamegraph-rs/flamegraph), tokio-console 0.1.14 (tokio-rs/console); all permissive
@@ -81,29 +84,33 @@ pinning. They are never default application dependencies or default setup instal
 
 ## Reviewed scanner exceptions (issue #17)
 
-Owner: repository maintainer. All exceptions expire **2026-11-21**; the real
-supply-chain hook checks expiry, exact crate versions and attribution. PR #13
-reviews admission; #17 tracks upstream removal. Duplicate bans remain enabled:
-only incompatible, exact-version transitive APIs listed in deny.toml are skipped.
-The lockfile pins both versions; new versions are not implicitly approved.
-The merged SDK/scanner graph additionally needs exact `untrusted 0.7.1` alongside
-0.9.0: Kingfisher's AWS-LC parser and SDK rustls-webpki require incompatible APIs.
-This is an issue #17 duplicate allowance, not an advisory waiver.
+Owner is the repository maintainer. The supply-chain gate enforces the
+**2027-02-23** expiry, exact package entries and attribution. Issue #17 tracks
+removal. The Kingfisher upgrade drops the `term_size` and `unsafe-libyaml`
+maintenance exceptions, the `colored` license exception and the duplicate skips
+for packages absent from the upgraded graph. The duplicate policy keeps exact-version
+entries for the reviewed incompatible APIs. New pairs include `faster-hex`, `lock_api`,
+`parking_lot`, `parking_lot_core` and `redox_syscall`.
+The SDK and scanner still require `untrusted` 0.9.0 and 0.7.1, respectively.
+Both locks advance `rustix` to 1.1.6 and the workspace advances `url` to 2.5.9
+to address [RUSTSEC-2026-0486](https://rustsec.org/advisories/RUSTSEC-2026-0486)
+and [RUSTSEC-2026-0592](https://rustsec.org/advisories/RUSTSEC-2026-0592).
 
-Unmaintained anymap2 is reached through Liquid (validation templates are not
-executed); term_size through tokei (terminal rendering is not called);
-unsafe-libyaml through serde_yaml (only immutable embedded catalog YAML is parsed
-by builtin startup, never file/input YAML). These are maintenance exceptions,
-not vulnerability waivers. There is no safe semver update for these edges;
-replacing an upstream parser is a separate reviewed dependency change.
+Two maintenance advisories have exact-ID exceptions. Mandatory Liquid still pulls
+in unmaintained `anymap2` with scanner validator features disabled. `chrono` has
+no patched release and is present through `s3s` in the synthetic S3 mock dev
+graph. Retire the exceptions when the respective upstream dependencies migrate.
 
-License exceptions are exact-package scoped: CC0-1.0 for bip39/bitcoin_hashes/
-hex-conservative; permissive Zlib for foldhash/zlib-rs; permissive BSL-1.0 for
-xxhash-rust; MPL-2.0 for unmodified colored. Preserve MPL notices and supply that
-crate's source with binary distribution; file-level obligations do not relicense
-the application's MIT source. libfuzzer-sys 0.4.13 additionally uses permissive
-NCSA and belongs only to the isolated fuzz workspace. Preserve all upstream
-notices when distributing. No license category is globally disabled.
+The exact-package license entries cover CC0-1.0 for `bip39`, `bitcoin_hashes` and
+`hex-conservative`, Zlib for `foldhash` and `zlib-rs`, BSL-1.0 for `xxhash-rust`,
+and NCSA for the isolated `libfuzzer-sys` dev tool. `kingfisher-rules` 3.3.0
+declares Apache-2.0 AND MIT AND CC-BY-SA-4.0, with share-alike applying to the
+bundled wordfreq data, Copyright 2022 Robyn Speer. The application source is MIT.
+Release archives include the application license, Kingfisher license and notices,
+catalog attribution and the bundled data's separate license and attribution from
+the locked source. Extract `disk-archive` from the release archive to verify its
+SBOM attestation. Preserve the notices when redistributing the archive and follow
+the CC-BY-SA-4.0 share-alike terms when redistributing adaptations of the data.
 
 The isolated fuzz workspace has its own committed lockfile and cargo-deny gate.
 CI installs cargo-fuzz 0.13.2 and nightly-2026-10-20, distinct from the workspace
@@ -113,8 +120,8 @@ not a production dependency, and credential verification/update checks are off.
 
 ## SQLite state-writer admission
 
-The async shell uses registry `rusqlite 0.40.2` with defaults disabled and only
-`libsqlite3-sys`/`bundled` enabled. The lockfile admits `libsqlite3-sys 0.38.2`,
+The async shell uses registry `rusqlite 0.41.1` with defaults disabled and only
+`libsqlite3-sys`/`bundled` enabled. The lockfile admits `libsqlite3-sys 0.39.1`,
 `fallible-iterator 0.3.0`, `fallible-streaming-iterator 0.1.9` and the native build
 helper `vcpkg 0.2.15`; existing registry identities and immutable Git pins remain
 unchanged. Bundled SQLite avoids an ambient system-library version dependency;
@@ -122,6 +129,17 @@ loadable extensions and the default alternate backends are not enabled. One boun
 blocking writer owns the connection. Re-run license/advisory/feature checks,
 SQLite durability/resume regressions and every workspace SBOM on upgrades. No new
 advisory, license or duplicate-version exception is introduced for this layer.
+
+The SQLite security update for
+[RUSTSEC-2026-0459](https://rustsec.org/advisories/RUSTSEC-2026-0459) upgrades
+only `rusqlite` and `libsqlite3-sys`. The latter bundles SQLite 3.54.1, above the
+patched floor of 3.54.0 for mismatched database/WAL page sizes exposing stale
+page-cache memory. Upstream's current
+[rusqlite 0.41.1 release](https://github.com/rusqlite/rusqlite/releases/tag/v0.41.1)
+and the registry crate's bundled SQLite version were checked for this change.
+No system-SQLite substitution, SQLCipher feature, advisory exception, or runtime
+state migration is introduced. Keep the bundled SQLite floor patched on future
+upgrades and rerun state durability/resume and complete supply-chain gates.
 
 ## October 2026 security patch floor
 

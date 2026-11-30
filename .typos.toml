@@ -12,3 +12,7 @@ extend-exclude = [
 # Exact upstream detector/product names and native start-of-match terminology.
 canva = "canva"
 SOM = "SOM"
+
+[default.extend-identifiers]
+# LINT-JUSTIFICATION: Exact rustix flag for least-privilege write-only creation.
+WRONLY = "WRONLY"

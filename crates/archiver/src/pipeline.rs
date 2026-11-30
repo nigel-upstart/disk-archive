@@ -253,9 +253,11 @@ pub async fn run_profiled(
         // Capture must start before admitting destructive work. On an initialization
         // failure drain constructed services, but never acquire source/work ownership.
         let profile_pool = services.pool.clone();
+        let capture_config = config.clone();
         let capture = profile_pool
             .run(&CancellationToken::new(), move || {
-                crate::profile::Capture::start(request).map_err(|_| Error::Profiling)
+                crate::profile::Capture::start(request, &capture_config)
+                    .map_err(|_| Error::Profiling)
             })
             .await;
         let capture = match capture {

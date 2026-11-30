@@ -24,6 +24,7 @@ use disk_archive_storage::{
 use sha2::{Digest as _, Sha256};
 
 const FILES: usize = 32;
+const RULES: usize = 502;
 const PRIVATE: &str = "SYNTHETIC-PRIVATE-TRACE-CANARY-7281";
 
 fn main() -> Result<(), Error> {
@@ -137,7 +138,7 @@ async fn services(work: PathBuf) -> Result<(MockS3, Services), Error> {
                 .map_err(|_| Error::Blocked)
         })
         .await?;
-    if scanner.rule_count() != 488 {
+    if scanner.rule_count() != RULES {
         return Err(Error::Blocked);
     }
     let mock = MockS3::start().await.map_err(|_| Error::Store)?;
@@ -197,7 +198,19 @@ async fn run(
     let counters = services.counters.clone();
     #[cfg(feature = "profiling-console")]
     let console = if mode == "console" {
-        Some(disk_archive_profiling::console().map_err(|_| Error::Profiling)?)
+        match pool
+            .run(&CancellationToken::new(), || {
+                disk_archive_profiling::console().map_err(|_| Error::Profiling)
+            })
+            .await
+        {
+            Ok(console) => Some(console),
+            Err(error) => {
+                let _ = services.store.drain().await;
+                let _ = mock.shutdown().await;
+                return Err(error);
+            }
+        }
     } else {
         None
     };
@@ -267,16 +280,24 @@ async fn run(
     }
     let path = output.join("run.json");
     pool.run(&CancellationToken::new(), move || {
-        write_json(
-            &path,
-            &serde_json::json!({
-                "schema":1,"files":FILES,"deleted":report.deleted,"retained":report.retained,
-                "rules":488,"verified_downloads":FILES,"process_spawns":report.process_spawns,
-                "peak_temp_bytes":snapshot.peak_temp_bytes,
-            }),
-        )
+        write_run_receipt(&path, &report, snapshot.peak_temp_bytes)
     })
     .await
+}
+
+fn write_run_receipt(
+    path: &Path,
+    report: &disk_archive::pipeline::Report,
+    peak_temp_bytes: u64,
+) -> Result<(), Error> {
+    write_json(
+        path,
+        &serde_json::json!({
+            "schema":1,"files":FILES,"deleted":report.deleted,"retained":report.retained,
+            "rules":RULES,"verified_downloads":FILES,"process_spawns":report.process_spawns,
+            "peak_temp_bytes":peak_temp_bytes,
+        }),
+    )
 }
 
 fn rows(work: &Path, root: &Path) -> Result<Vec<Row>, Error> {

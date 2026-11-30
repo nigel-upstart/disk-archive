@@ -1,7 +1,7 @@
 # Optional synthetic profiling
 
 **Owner:** Maintainers · **Status:** Application integration prepared; end-to-end validation pending
-**Last updated:** 2026-10-24 · **Links:** [issue 8](https://github.com/nigel-upstart/disk-archive/issues/8), [storage boundary](storage.md), [dependency admission](dependencies.md)
+**Last updated:** 2026-11-30 · **Links:** [issue 8](https://github.com/nigel-upstart/disk-archive/issues/8), [storage boundary](storage.md), [dependency admission](dependencies.md)
 
 Profiling is diagnostic, not a throughput baseline or production acceptance. The default build
 has no Chrome exporter, subscriber, console or DHAT dependency and starts no profiling resources.
@@ -18,7 +18,7 @@ The manual CI job may configure those permissions on its disposable runner.
 
 `task profile:trace`, `task profile:heap`, `task profile:console` and `task profile:cpu` build
 `crates/archiver/examples/profile-corpus.rs` and bind the exact executable from strict Cargo JSON.
-The driver uses the actual 488-rule native catalog, bounded application pipeline and `SdkStore`
+The driver uses the actual 502-rule native catalog, bounded application pipeline and `SdkStore`
 injected with localhost `MockS3` and fake credentials. Its independent corpus has 32 synthetic
 JSONL files with planted tokens, not a throughput baseline or a substitute pipeline. It checks
 terminal deletion rows, independently downloads/decompresses each archive, checks source and gzip
@@ -45,7 +45,10 @@ positive control. Each selected profiler must leave zero mutable-resource attemp
 Explicit CLI selections are `--profile-trace PATH` (`profiling`), `--profile-heap PATH`
 (`profiling-heap`) and `--profile-console` (`profiling-console`, explicit `tokio_unstable`).
 Only one selection is accepted. No profiling environment filter or automatic output directory
-is used by the application. Dry-run parses these options but never initializes their resources.
+is used by the application. Trace and heap outputs need an existing parent outside the source
+roots and work directory, and never overwrite an existing path. Console binds its loopback port
+before archival begins and stops the server and its aggregator after drain. Dry-run parses these
+options but never initializes their resources.
 A capture initialization failure drains constructed services and returns before source/work
 ownership or destructive work begins. An export failure after work starts is reported only after
 all pipeline shutdown barriers; it does not unwind ownership during an in-flight upload.
@@ -72,8 +75,8 @@ during `task profile:console` to inspect task polls and resource waits. Console 
 static error unless the build explicitly sets `RUSTFLAGS="--cfg tokio_unstable"`; its Task does so.
 
 Artifacts can still contain compiler symbols and build-source locations. Treat them as sensitive
-operational data, inspect them before sharing, and retain them only in the private repository's
-short-lived manual CI artifacts. Profiling is not permission to publish repository history.
+operational data. Only the synthetic workload's validated artifacts may be uploaded by the manual
+CI workflow. Inspect locally captured artifacts before sharing them. Profiling is not permission to publish repository history.
 
 ## Privacy and trust boundary
 

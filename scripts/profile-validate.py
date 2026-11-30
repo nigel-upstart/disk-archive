@@ -95,7 +95,7 @@ def validate(mode: str, path: pathlib.Path) -> None:
             raise ValueError("invalid pipeline receipt")
         if any(type(v) is not int or v < 0 for v in value.values()):
             raise ValueError("invalid pipeline counters")
-        if value["schema"] != 1 or value["files"] != 32 or value["deleted"] != 32 or value["verified_downloads"] != 32 or value["retained"] != 0 or value["rules"] != 488 or value["process_spawns"] != 0 or not value["peak_temp_bytes"]:
+        if value["schema"] != 1 or value["files"] != 32 or value["deleted"] != 32 or value["verified_downloads"] != 32 or value["retained"] != 0 or value["rules"] != 502 or value["process_spawns"] != 0 or not value["peak_temp_bytes"]:
             raise ValueError("pipeline did not complete actual corpus verification")
     elif mode == "cpu":
         if not isinstance(value.get("meta"), dict) or not isinstance(value.get("threads"), list):

@@ -44,6 +44,11 @@ jobs:
         run: python3 scripts/profile-default.py
       - name: Compile actual application and synthetic example (no profiling run on PRs)
         run: cargo check --locked -p disk-archive --all-targets --all-features
+      - name: Test console startup and shutdown on loopback
+        if: matrix.flavor == 'console'
+        run: |
+          cargo test --locked -p disk-archive-profiling --features console --test console
+          cargo test --locked -p disk-archive --features profiling-console --test pipeline occupied_console_port_drains_without_admitting_mutation
       - name: Audit completely inert profiling-enabled CLI dry-run
         if: matrix.flavor == 'stable'
         run: |
@@ -74,7 +79,7 @@ jobs:
         run: |
           pin=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
           rustup toolchain install "$pin" --profile minimal --component llvm-tools-preview
-      - uses: jdx/mise-action@8418fedb1110381a0d3ba51a7a415d7c1b884550 # v5.2.2
+      - uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5.4.0
         with:
           version: 2026.10.15
       - name: Configure sampling only on this disposable runner
