@@ -1,7 +1,7 @@
 id: profiling-skip-all
 language: Rust
 severity: error
-message: Instrumentation must skip all arguments and explicitly select only safe fields.
+message: Instrumentation must begin with skip_all and explicitly select only safe fields.
 files:
   - "crates/**/*.rs"
 rule:
@@ -21,9 +21,14 @@ rule:
               inside:
                 kind: attribute
                 regex: '^cfg_attr\s*\('
+                stopBy: end
+              any:
+                - inside:
+                    kind: attribute
+                - follows:
+                    kind: identifier
+                    regex: '^cfg_attr$'
       - not:
           precedes:
             kind: token_tree
-            has:
-              kind: identifier
-              regex: '^skip_all$'
+            regex: '^\(\s*skip_all\s*[,)]'

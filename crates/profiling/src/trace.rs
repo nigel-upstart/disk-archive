@@ -100,9 +100,12 @@ impl Session {
     /// # Errors
     /// Rejects an existing global subscriber.
     pub fn trace_to(output: File) -> Result<Self, ProfileError> {
-        // Building a second Chrome layer replaces the calling thread's sender
-        // even before subscriber installation. The global subscriber is one-shot.
-        if TRACE_ATTEMPTED.swap(true, Ordering::AcqRel) {
+        // Building Chrome replaces this thread's cached sender. Reject an existing
+        // dispatcher before constructing the exporter, and permit only one helper
+        // attempt even if concurrent callers race before the global install.
+        if tracing::dispatcher::get_default(|d| !d.is::<tracing::subscriber::NoSubscriber>())
+            || TRACE_ATTEMPTED.swap(true, Ordering::AcqRel)
+        {
             return Err(ProfileError::AlreadyInitialized);
         }
         let buffer = BoundedWriter::default();

@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: profiling-${{ github.ref }}
+  group: profiling-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -86,9 +86,10 @@ jobs:
         if: matrix.mode == 'cpu'
         run: |
           sudo sysctl kernel.perf_event_paranoid=-1
-          sudo sysctl kernel.kptr_restrict=0
-          perf_bin=$(find /usr/lib/linux-tools -type f -name perf -print -quit)
+          # Ubuntu's versioned perf is exposed here through a package symlink.
+          perf_bin=$(find -L /usr/lib/linux-tools -type f -name perf -print -quit)
           test -n "$perf_bin"
+          "$perf_bin" version
           mkdir -p "$RUNNER_TEMP/profile-bin"
           ln -s "$perf_bin" "$RUNNER_TEMP/profile-bin/perf"
           echo "$RUNNER_TEMP/profile-bin" >> "$GITHUB_PATH"
