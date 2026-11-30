@@ -48,8 +48,13 @@ def main():
         subprocess.run([sys.executable, "-B", str(TESTS / "audit_processes.py"),
                         "--binary", binary], cwd=ROOT, check=True)
     else:
-        features = ["--all-features"] if args.profiling else []
-        binary = executable(["build", "-p", "disk-archive", "--bin", "disk-archive", "--locked", *features], "disk-archive")
+        if args.profiling:
+            # Reuse the all-feature build graph for the CLI and the collector.
+            build = ["build", "--workspace", "--all-features", "--bins", "--locked"]
+        else:
+            # The negative control must use a binary without profiling features.
+            build = ["build", "-p", "disk-archive", "--bin", "disk-archive", "--locked"]
+        binary = executable(build, "disk-archive")
         subprocess.run([sys.executable, "-B", str(TESTS / "cli.py"),
                         "--binary", binary, *(["--profiling"] if args.profiling else [])], cwd=ROOT, check=True)
         subprocess.run([sys.executable, "-B", str(TESTS / "audit_processes.py"),
