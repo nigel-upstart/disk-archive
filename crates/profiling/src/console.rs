@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use super::ProfileError;
 use tokio_stream::wrappers::TcpListenerStream;
+use tracing::instrument::WithSubscriber as _;
 use tracing_subscriber::{Layer as _, layer::SubscriberExt as _};
 
 /// Loopback-only console server. Dropping the guard aborts both supervised futures.
@@ -68,7 +69,6 @@ pub fn console() -> Result<ConsoleSession, ProfileError> {
         .event_buffer_capacity(4096)
         .client_buffer_capacity(256)
         .retention(Duration::from_secs(30))
-        .enable_self_trace(false)
         .build();
     let layer = layer.with_filter(tracing_subscriber::filter::filter_fn(|metadata| {
         // Exact targets audited against pinned Tokio 1.54.1. No namespace prefix
@@ -94,7 +94,8 @@ pub fn console() -> Result<ConsoleSession, ProfileError> {
     tracing::subscriber::set_global_default(tracing_subscriber::registry().with(layer))
         .map_err(|_| ProfileError::AlreadyInitialized)?;
     let parts = server.into_parts();
-    let task = handle.spawn(async move {
+    let quiet = tracing::Dispatch::none();
+    let supervisor = async move {
         // Own the listener and aggregator futures together. Server::serve would
         // spawn them internally and detach both when the wrapper is cancelled.
         let serve = tonic::transport::Server::builder()
@@ -106,6 +107,11 @@ pub fn console() -> Result<ConsoleSession, ProfileError> {
             result = Box::pin(serve) => result.map_err(|_| ProfileError::Output),
             () = Box::pin(parts.aggregator.run()) => Err(ProfileError::Output),
         }
+    };
+    // Suppress the supervisor spawn and polls, as well as transport task spawns
+    // performed inside those polls, without changing the application's dispatcher.
+    let task = tracing::dispatcher::with_default(&quiet, || {
+        handle.spawn(supervisor.with_current_subscriber())
     });
     Ok(ConsoleSession { task: Some(task) })
 }

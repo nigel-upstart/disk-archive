@@ -65,7 +65,10 @@ def main() -> None:
         credentials = base / "credential-canary"
         credentials.write_bytes(b"must not load providers")
         trace = base / "syscalls"
-        prefix = ["strace", "-f", "-qq", "-s", "4096", "-e", "trace=%file,%network,%process,flock,fcntl,ftruncate,fchmod,fchown,fsetxattr,fremovexattr", "-o", str(trace)]
+        # A timeout kills strace; EXITKILL also terminates the tracees before fixture cleanup.
+        prefix = ["strace", "--kill-on-exit", "-f", "-qq", "-s", "4096", "-e",
+                  "trace=%file,%network,%process,flock,fcntl,ftruncate,fchmod,fchown,fsetxattr,fremovexattr",
+                  "-o", str(trace)]
         env = {"PATH": os.defpath, "HOME": str(base),
                "DISK_ARCHIVE_BUCKET": "synthetic-archive", "DISK_ARCHIVE_PREFIX": "synthetic",
                "DISK_ARCHIVE_ROOTS_ALL_FILES": str(root), "DISK_ARCHIVE_WORK_DIR": str(base / "work"),
