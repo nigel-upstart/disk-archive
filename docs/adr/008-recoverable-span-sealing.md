@@ -63,15 +63,17 @@ compared with redaction. It only moves the trust boundary from "nothing recovera
 - **Key ids** are 64 random bits, public and non-secret. Recovery uses them to choose
   a key, which supports rotation.
 - **Keyring file:** versioned text; `retired` entries open only, and exactly one
-  trailing `active` entry seals. Loading opens without following a final symlink and
-  checks the opened descriptor. The file must be regular, owned by the effective
+  trailing `active` entry seals. Loading validates the parent directory descriptor, then opens
+  the file relative to it (`openat`, no symlink follow, non-blocking) and checks the opened
+  descriptor. The file must be regular, owned by the effective
   user and grant no group or other permission bits (for example 0600 or 0400). Its parent directory must be owned by
   that user and grant no group/other access. Writing never overwrites an existing
   file. `ensure_outside_roots` rejects key paths that resolve inside a configured
   root or the work directory.
 - **Recovery is fail-closed:** a malformed marker, unknown key id, wrong key, wrong
   context or tampered byte fails the entire `restore` call and returns no partial
-  output. `seal_spans` refuses input that already contains the marker prefix outside
+  output. Every `[ENCRYPTED-SECRET:` occurrence is reserved, so an unsupported version
+  fails instead of passing through. `seal_spans` refuses input that already contains that prefix outside
   the sealed spans, so `restore` is an exact byte-for-byte inverse. It never guesses.
 
 The default archive path, frozen goldens and verified kernels are unchanged by this

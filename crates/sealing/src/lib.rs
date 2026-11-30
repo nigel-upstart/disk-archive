@@ -35,6 +35,10 @@ use zeroize::{Zeroize as _, Zeroizing};
 
 /// Every sealed marker begins with these bytes.
 pub const MARKER_PREFIX: &[u8] = b"[ENCRYPTED-SECRET:v1:";
+/// Reserved marker family for every version. Recovery refuses any family member it
+/// cannot authenticate (including unsupported versions); sealing refuses input that
+/// already contains it.
+pub const MARKER_FAMILY: &[u8] = b"[ENCRYPTED-SECRET:";
 /// Largest plaintext span accepted by [`Keyring::seal`].
 pub const MAX_SPAN_BYTES: usize = 64 * 1024;
 /// Longest possible marker; recovery never scans further than this for a terminator.
@@ -264,7 +268,7 @@ impl Keyring {
     /// every other byte unchanged. Ranges must be non-empty, sorted and disjoint.
     ///
     /// Fails with [`SealError::Ambiguous`] if bytes outside the spans already
-    /// contain [`MARKER_PREFIX`], so [`Keyring::restore`] is an exact inverse.
+    /// contain [`MARKER_FAMILY`], so [`Keyring::restore`] is an exact inverse.
     ///
     /// # Errors
     /// Any error invalidates the whole result; the caller must block, not upload.
@@ -317,7 +321,7 @@ impl Keyring {
     ) -> Result<Zeroizing<Vec<u8>>, SealError> {
         let mut output = Zeroizing::new(Vec::new());
         let mut pos = 0;
-        while let Some(start) = find(input.get(pos..).ok_or(SealError::Invalid)?, MARKER_PREFIX)
+        while let Some(start) = find(input.get(pos..).ok_or(SealError::Invalid)?, MARKER_FAMILY)
             .map(|offset| pos + offset)
         {
             append(
@@ -406,7 +410,12 @@ impl Keyring {
     /// Serialize to the key file format. The returned text is secret key material.
     #[must_use]
     pub fn to_key_file(&self) -> Zeroizing<String> {
-        let mut out = Zeroizing::new(String::from(KEY_FILE_HEADER));
+        // Reserve the exact size first: growth would free buffers holding key bytes.
+        let line = "retired ".len() + KID_HEX + 1 + KEY_LEN * 2 + 1;
+        let mut out = Zeroizing::new(String::with_capacity(
+            KEY_FILE_HEADER.len() + 1 + line * self.entries.len(),
+        ));
+        out.push_str(KEY_FILE_HEADER);
         out.push('\n');
         let last = self.entries.len().saturating_sub(1);
         for (index, entry) in self.entries.iter().enumerate() {
@@ -428,10 +437,12 @@ impl Keyring {
     /// # Errors
     /// [`SealError::KeyFilePermissions`], [`SealError::KeyFile`] or parse errors.
     pub fn load(path: &Path) -> Result<Self, SealError> {
-        check_parent(path)?;
-        let fd = rustix::fs::open(
-            path,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NOCTTY,
+        let (dir, name) = checked_parent(path)?;
+        // NONBLOCK: a FIFO planted at the path must not hang before the fstat check.
+        let fd = rustix::fs::openat(
+            &dir,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK,
             Mode::empty(),
         )
         .map_err(|e| {
@@ -459,9 +470,10 @@ impl Keyring {
     /// # Errors
     /// [`SealError::KeyFilePermissions`] or [`SealError::KeyFile`].
     pub fn write_new(&self, path: &Path) -> Result<(), SealError> {
-        check_parent(path)?;
-        let fd = rustix::fs::open(
-            path,
+        let (dir, name) = checked_parent(path)?;
+        let fd = rustix::fs::openat(
+            &dir,
+            name,
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::RUSR | Mode::WUSR,
         )
@@ -561,7 +573,11 @@ fn aead_key(entry: &Entry) -> Result<LessSafeKey, SealError> {
         .map_err(|_| SealError::Crypto)
 }
 
-fn check_parent(path: &Path) -> Result<(), SealError> {
+/// Open and validate the parent directory, returning its descriptor and the final
+/// component. Callers use `openat` on that descriptor, so a parent renamed or
+/// replaced after validation cannot redirect the key file.
+fn checked_parent(path: &Path) -> Result<(File, &std::ffi::OsStr), SealError> {
+    let name = path.file_name().ok_or(SealError::KeyFile)?;
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
@@ -572,7 +588,9 @@ fn check_parent(path: &Path) -> Result<(), SealError> {
         Mode::empty(),
     )
     .map_err(|_| SealError::KeyFilePermissions)?;
-    check_private(&File::from(fd), true)
+    let dir = File::from(fd);
+    check_private(&dir, true)?;
+    Ok((dir, name))
 }
 
 /// Checks the opened descriptor (fstat), not the path, so a swap after open is moot.
@@ -614,8 +632,8 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 fn count_prefixes(bytes: &[u8]) -> usize {
     bytes
-        .windows(MARKER_PREFIX.len())
-        .filter(|w| *w == MARKER_PREFIX)
+        .windows(MARKER_FAMILY.len())
+        .filter(|w| *w == MARKER_FAMILY)
         .count()
 }
 

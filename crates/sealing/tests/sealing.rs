@@ -351,8 +351,23 @@ fn preexisting_marker_text_is_ambiguous_not_guessed() -> TestResult {
         ring.restore(&input, CTX, MAX).err(),
         Some(SealError::Malformed)
     );
-    // A forged but well-formed marker without the key fails authentication.
+    // Unsupported versions of the reserved family are refused, never passed through.
     let genuine = ring.seal("generic", CTX, SPAN)?;
+    let future = genuine.replacen(":v1:", ":v2:", 1);
+    assert_eq!(
+        ring.restore(format!("a {future} b").as_bytes(), CTX, MAX)
+            .err(),
+        Some(SealError::Malformed)
+    );
+    let mut versioned = b"old [ENCRYPTED-SECRET:v2:x] ".to_vec();
+    let at = versioned.len();
+    versioned.extend_from_slice(SPAN);
+    assert_eq!(
+        ring.seal_spans(&versioned, &[(at..at + SPAN.len(), "generic")], CTX, MAX)
+            .err(),
+        Some(SealError::Ambiguous)
+    );
+    // A forged but well-formed marker without the key fails authentication.
     let (payload_start, _) = marker_payload(&genuine)?;
     let forged = format!("{}{}]", &genuine[..payload_start], "A".repeat(64));
     assert_eq!(

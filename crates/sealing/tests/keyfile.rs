@@ -155,3 +155,19 @@ fn key_inside_archive_root_or_work_dir_is_refused() -> TestResult {
     );
     Ok(())
 }
+
+/// A FIFO must be refused without blocking on a missing writer. `mknodat` is not
+/// available on Apple targets; the non-blocking open applies there too.
+#[cfg(not(target_vendor = "apple"))]
+#[test]
+fn fifo_is_refused_without_blocking() -> TestResult {
+    use rustix::fs::{CWD, FileType, Mode};
+    let dir = private_dir()?;
+    let fifo = dir.path().join("fifo");
+    rustix::fs::mknodat(CWD, &fifo, FileType::Fifo, Mode::RUSR | Mode::WUSR, 0)?;
+    assert_eq!(
+        Keyring::load(&fifo).err(),
+        Some(SealError::KeyFilePermissions)
+    );
+    Ok(())
+}
