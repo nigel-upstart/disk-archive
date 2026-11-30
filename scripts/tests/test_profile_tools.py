@@ -67,6 +67,8 @@ class DryRunAuditTests(unittest.TestCase):
                         'openat(AT_FDCWD, "tmp", O_RDWR|O_CREAT, 0600) = -1 EACCES',
                         'openat2(AT_FDCWD, "tmp", {flags=O_TMPFILE|O_RDWR}, 24) = -1 EACCES',
                         'flock(3, LOCK_EX|LOCK_NB) = -1 EAGAIN', 'fcntl(3, F_SETLKW, {}) = 0',
+                        'mknod("work/fifo", S_IFIFO|0600, 0) = 0',
+                        'mknodat(AT_FDCWD, "work/fifo", S_IFIFO|0600, 0) = 0',
                         'chmod("source/input.jsonl", 0600) = 0', 'fchmod(3, 0600) = 0',
                         'utimensat(AT_FDCWD, "source/input.jsonl", NULL, 0) = 0',
                         'clone(child_stack=NULL, flags=0) = 124',

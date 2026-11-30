@@ -1012,22 +1012,36 @@ async fn capture_cannot_create_files_in_work_or_source_namespaces()
             Ok(alias.join("diagnostics.json"))
         })
         .await?;
-    for path in [output, aliased_output] {
+    let directory_syntax = [
+        (
+            fixture.base.join("trailing.json/"),
+            fixture.base.join("trailing.json"),
+        ),
+        (
+            fixture.base.join("dot.json/."),
+            fixture.base.join("dot.json"),
+        ),
+    ];
+    let forbidden = [
+        (output.clone(), output),
+        (aliased_output.clone(), aliased_output),
+    ];
+    for (path, absent) in forbidden.into_iter().chain(directory_syntax) {
         let services = fixture.services(store.clone(), Arc::new(SyntheticScanner))?;
         let result = pipeline::run_profiled(
             Arc::new(fixture.config()?),
             options(),
             services,
             CancellationToken::new(),
-            disk_archive::profile::Request::Trace(path.clone()),
+            disk_archive::profile::Request::Trace(path),
         )
         .await;
         assert!(matches!(result, Err(Error::Profiling)));
-        assert!(!tokio::fs::try_exists(path).await?);
+        assert!(!tokio::fs::try_exists(absent).await?);
     }
     assert_eq!(fixture.remaining()?, 1);
     assert_eq!(store.puts.load(Ordering::SeqCst), 0);
-    assert_eq!(store.drains.load(Ordering::SeqCst), 2);
+    assert_eq!(store.drains.load(Ordering::SeqCst), 4);
     Ok(())
 }
 

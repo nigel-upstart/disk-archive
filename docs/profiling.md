@@ -46,8 +46,10 @@ Explicit CLI selections are `--profile-trace PATH` (`profiling`), `--profile-hea
 (`profiling-heap`) and `--profile-console` (`profiling-console`, explicit `tokio_unstable`).
 Only one selection is accepted. No profiling environment filter or automatic output directory
 is used by the application. Trace and heap outputs need an existing parent outside the source
-roots and work directory, and never overwrite an existing path. Console binds its loopback port
-before archival begins and stops the server and its aggregator after drain. Dry-run parses these
+roots and work directory, and never overwrite an existing path. Use a separate directory with a
+stable namespace: do not bind-mount a protected subtree as the output directory or move the
+output directory into a protected tree during a run. The ancestry check is not a sandbox against
+concurrent namespace changes. Console binds its loopback port before archival begins and stops the server and its aggregator after drain. Dry-run parses these
 options but never initializes their resources.
 A capture initialization failure drains constructed services and returns before source/work
 ownership or destructive work begins. An export failure after work starts is reported only after

@@ -12,7 +12,7 @@ import tempfile
 
 MUTATIONS = {
     "creat", "mkdir", "mkdirat", "unlink", "unlinkat", "rename", "renameat", "renameat2",
-    "rmdir", "truncate", "ftruncate", "symlink", "symlinkat", "link", "linkat",
+    "rmdir", "truncate", "ftruncate", "symlink", "symlinkat", "link", "linkat", "mknod", "mknodat",
     "chmod", "fchmod", "fchmodat", "fchmodat2", "chown", "lchown", "fchown", "fchownat",
     "utime", "utimes", "futimesat", "utimensat", "setxattr", "lsetxattr", "fsetxattr",
     "removexattr", "lremovexattr", "fremovexattr", "setxattrat", "removexattrat",

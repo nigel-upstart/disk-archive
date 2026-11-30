@@ -14,6 +14,12 @@ fn identity(metadata: &Metadata) -> (u64, u64) {
 }
 
 pub(super) fn open(path: &Path, config: &Config) -> Result<File, ProfileError> {
+    // Path::file_name strips directory syntax; do not create a different entry
+    // from the name supplied by the operator.
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.ends_with(b"/") || bytes.ends_with(b"/.") {
+        return Err(ProfileError::Output);
+    }
     let name = path.file_name().ok_or(ProfileError::Output)?;
     let parent = path.parent().ok_or(ProfileError::Output)?;
     let parent = if parent.as_os_str().is_empty() {
@@ -41,6 +47,7 @@ pub(super) fn open(path: &Path, config: &Config) -> Result<File, ProfileError> {
     }
 
     // Compare directory identities, not path spelling (which may vary by case or alias).
+    // The quiescent namespace contract excludes hidden mount aliases and renames.
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
     let mut ancestor = directory.try_clone().map_err(|_| ProfileError::Output)?;
     let mut current = identity(&ancestor.metadata().map_err(|_| ProfileError::Output)?);
