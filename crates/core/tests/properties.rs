@@ -204,11 +204,14 @@ impl Read for Chunks<'_> {
 
 #[test]
 fn chunk_boundaries_and_exact_line_budgets() -> TestResult {
-    let input = b"synthetic\r\nAPI_TOKEN=made-up\nlast";
+    let input = concat!(
+        "synthetic\r\nAPI_TOKEN=made-up\nbefore-----",
+        "BEGIN PRIVATE KEY-----\nYm9keQ==\n-----END PRIVATE KEY-----after\nlast"
+    )
+    .as_bytes();
     let p = plan("synthetic", "Test", Limits::default())?;
     let mut expected = Vec::new();
-    p.redact(input.as_slice(), &mut expected)
-        .map_err(|_| "redact")?;
+    p.redact(input, &mut expected).map_err(|_| "redact")?;
     for size in 1..=input.len() {
         let mut out = Vec::new();
         p.redact(Chunks { bytes: input, size }, &mut out)

@@ -21,6 +21,7 @@ Required: `DISK_ARCHIVE_BUCKET`, `DISK_ARCHIVE_PREFIX`. Optional:
 | `MIN_AGE_DAYS` | 30; checked conversion to seconds, 0 allowed |
 | `WORKERS` | available parallelism capped at 256, fallback 1; explicit values 1–256 |
 | `MAX_LINE_BYTES` | 1 MiB; max 16 MiB |
+| `MAX_PEM_BYTES` | 20,000 payload bytes between delimiters, including newlines; max 16 MiB |
 | `MAX_OUTPUT_LINE_BYTES` | 4 MiB; max 64 MiB (includes intermediates) |
 | `MAX_FINDINGS` | 256 raw variants; max 4096 |
 | `MAX_FINDING_BYTES` | 256 KiB total raw UTF-8; max 1 MiB |
@@ -53,11 +54,18 @@ dependency-free kernel attempts best-effort Drop wiping only, which may be
 optimized away and does **not** promise allocator-level zeroization. No raw-bearing type implements Debug
 or serialization; errors contain static categories, never source or I/O details.
 
-`RedactionPlan::redact(Read, Write)` buffers one bounded physical line and bounded
-intermediate transformations. Ordering matches Python: explicit drops, active PEM
-resume, kernel literals (raw/JSON forms/multiline pieces), inline PEM, unmatched
-BEGIN, env assignments, then mandatory kernel literal guard. The final guard is an
-intentional security improvement over legacy marker-collision behavior. The
+`RedactionPlan::redact(Read, Write)` buffers one bounded physical line, a bounded
+retained PEM prefix/label, and bounded intermediate transformations. Original PEM
+boundaries are checked before explicit drops, kernel literals and env assignments,
+then the mandatory kernel literal guard runs. Matching BEGIN/END labels delimit
+each replacement; surrounding bytes are retained without inventing newlines.
+Physical multiline bodies accept only base64 characters and ASCII space, tab,
+CR and LF. Inline bodies also accept escaped newlines and binary bytes, but quotes
+are ambiguous string boundaries. Nested/orphan/mismatched/unterminated markers,
+non-key-shaped multiline bodies and explicit drops overlapping PEM spans fail
+with value-free `PemBoundary`; over-limit payloads fail with `Budget`. JSONL
+strings containing escaped multiline keys retain their surrounding record bytes.
+The final guard is an intentional security improvement over legacy marker-collision behavior. The
 count reports replacements, plus separate final-guard dropped-line telemetry.
 Binary input, CRLF and absence of a final newline are supported.
 
@@ -79,7 +87,8 @@ remain E's responsibility.
 
 `cargo test --locked -p disk-archive-core --test golden golden_parity` consumes all 16
 frozen Python-derived fixtures in `fixtures/redactor/` and compares actual Rust output bytes
-and replacement counts. `python3 -B scripts/frozen-oracle.py` checks their pinned integrity,
+and replacement counts, with named fail-closed exceptions for issue #38.
+`python3 -B scripts/frozen-oracle.py` checks their pinned integrity,
 schema, count and ordered IDs, not Rust behavior. [Provenance and retirement](../../docs/redaction-oracle.md)
 record the reference revisions/hashes; expectations must never be regenerated from Rust.
 The original sanitized Python check remains until fresh Rust validation permits retirement.

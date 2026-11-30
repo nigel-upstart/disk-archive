@@ -84,6 +84,28 @@ fn ca_bundle_fallback_is_read_only_and_app_setting_wins() -> TestResult {
 }
 
 #[test]
+fn pem_budget_is_positive_bounded_and_configurable() -> TestResult {
+    assert_eq!(
+        load(&base(""))
+            .map_err(|_| "defaults")?
+            .redaction
+            .max_pem_bytes,
+        20_000
+    );
+    assert_eq!(
+        load(&base("DISK_ARCHIVE_MAX_PEM_BYTES=123"))
+            .map_err(|_| "override")?
+            .redaction
+            .max_pem_bytes,
+        123
+    );
+    for value in ["0", "16777217", "invalid"] {
+        assert!(load(&base(&format!("DISK_ARCHIVE_MAX_PEM_BYTES={value}"))).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn required_settings_and_invalid_values_fail_closed() {
     for text in [
         "",

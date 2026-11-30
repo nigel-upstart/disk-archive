@@ -8,16 +8,11 @@ use std::collections::BTreeSet;
 use std::io::{BufReader, Read, Write};
 use std::sync::LazyLock;
 
-use disk_archive_verified::{needles, pem};
+use disk_archive_verified::needles;
 use regex::bytes::Regex;
 use zeroize::Zeroizing;
 
-static INLINE: LazyLock<Result<Regex, RedactError>> = LazyLock::new(|| {
-    Regex::new(
-        r"(?-u)-----BEGIN [A-Z ]*PRIVATE KEY-----.{0,20000}?-----END [A-Z ]*PRIVATE KEY-----",
-    )
-    .map_err(|_| RedactError::Invalid)
-});
+mod pem;
 static ENV: LazyLock<Result<Regex, RedactError>> = LazyLock::new(|| {
     Regex::new(r#"(?-u)((?:[A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIALS|AUTH)[A-Z0-9_]*)=)("[^"\n]{0,4096}"|'[^'\n]{0,4096}'|[^\s"']+)"#).map_err(|_| RedactError::Invalid)
 });
@@ -30,6 +25,8 @@ pub use disk_archive_verified::needles::FindingRaw;
 pub struct Limits {
     /// Input physical line bytes, including newline.
     pub max_line_bytes: usize,
+    /// Maximum bytes between matching PEM delimiters, including physical newlines.
+    pub max_pem_bytes: usize,
     /// Intermediate and final output bytes per physical input line.
     pub max_output_line_bytes: usize,
     /// Count of raw variants supplied by scanner callbacks.
@@ -48,6 +45,7 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             max_line_bytes: 1_048_576,
+            max_pem_bytes: 20_000,
             max_output_line_bytes: 4_194_304,
             max_findings: 256,
             max_finding_bytes: 262_144,
@@ -65,6 +63,8 @@ pub enum RedactError {
     Budget,
     /// Invalid label, line number, limits, or internal fixed pattern.
     Invalid,
+    /// Ambiguous, mismatched, overlapping, or unterminated PEM boundaries.
+    PemBoundary,
     /// Read failed; partial output must be discarded.
     Read,
     /// Write failed; partial output must be discarded.
@@ -93,6 +93,7 @@ impl PlanBuilder {
     pub fn new(limits: Limits) -> Result<Self, RedactError> {
         if [
             limits.max_line_bytes,
+            limits.max_pem_bytes,
             limits.max_output_line_bytes,
             limits.max_findings,
             limits.max_finding_bytes,
@@ -213,7 +214,6 @@ impl PlanBuilder {
             ),
             needles,
             drops,
-            inline: INLINE.as_ref().map_err(|e| *e)?,
             env: ENV.as_ref().map_err(|e| *e)?,
         })
     }
@@ -225,7 +225,6 @@ pub struct RedactionPlan {
     literal_output_limit: usize,
     needles: needles::NeedleSet,
     drops: BTreeSet<u64>,
-    inline: &'static Regex,
     env: &'static Regex,
 }
 
@@ -249,14 +248,23 @@ impl RedactionPlan {
     pub fn redact(&self, input: impl Read, mut output: impl Write) -> Result<Report, RedactError> {
         let mut reader = BufReader::with_capacity(8192.min(self.limits.max_line_bytes), input);
         let mut line = Zeroizing::new(Vec::new());
-        let mut state = pem::PemState::default();
+        let mut pem = pem::BoundedPem::new(self.limits);
         let mut report = Report::default();
         while read_line(&mut reader, &mut line, self.limits.max_line_bytes)? {
             report.lines = report.lines.checked_add(1).ok_or(RedactError::Budget)?;
-            let (transformed, count) = if self.drops.contains(&report.lines) {
+            let drop_line = self.drops.contains(&report.lines);
+            if drop_line && pem.touches_span(&line) {
+                return Err(RedactError::PemBoundary);
+            }
+            // Validate original bytes before substitutions can erase or alter delimiters.
+            let Some((bounded, pem_count)) = pem.push(&line)? else {
+                continue;
+            };
+            let bounded = Zeroizing::new(bounded);
+            let (transformed, count) = if drop_line {
                 (b"[REDACTED-LINE]\n".to_vec(), 1)
             } else {
-                self.transform(state.resume(&line), &mut state)?
+                self.transform(&bounded)?
             };
             let transformed = Zeroizing::new(transformed);
             if transformed.len() > self.limits.max_output_line_bytes {
@@ -270,6 +278,7 @@ impl RedactionPlan {
             report.replacements = report
                 .replacements
                 .checked_add(count)
+                .and_then(|n| n.checked_add(pem_count))
                 .ok_or(RedactError::Budget)?;
             report.guarded_lines = report
                 .guarded_lines
@@ -279,38 +288,16 @@ impl RedactionPlan {
                 .write_all(&guarded_bytes)
                 .map_err(|_| RedactError::Write)?;
         }
+        pem.finish()?;
         Ok(report)
     }
 
-    fn transform(
-        &self,
-        line: &[u8],
-        state: &mut pem::PemState,
-    ) -> Result<(Vec<u8>, u64), RedactError> {
+    fn transform(&self, line: &[u8]) -> Result<(Vec<u8>, u64), RedactError> {
         let (line, count) =
             needles::replace_all_bounded(line, &self.needles, self.literal_output_limit)
                 .map_err(|_| RedactError::Budget)?;
         let line = Zeroizing::new(line);
-        let mut count = u64::try_from(count).map_err(|_| RedactError::Budget)?;
-        let (line, n) = self.substitute(self.inline, &line, b"[REDACTED-PRIVATE-KEY]", false)?;
-        count = count.checked_add(n).ok_or(RedactError::Budget)?;
-        let mut line = Zeroizing::new(line);
-        if let Some(begin) = pem::begin(&line) {
-            let mut next = Zeroizing::new(Vec::new());
-            append(
-                &mut next,
-                line.get(..begin.start).ok_or(RedactError::Invalid)?,
-                self.limits.max_output_line_bytes,
-            )?;
-            append(
-                &mut next,
-                b"[REDACTED-PRIVATE-KEY]\n",
-                self.limits.max_output_line_bytes,
-            )?;
-            line = next;
-            state.enter();
-            count = count.checked_add(1).ok_or(RedactError::Budget)?;
-        }
+        let count = u64::try_from(count).map_err(|_| RedactError::Budget)?;
         let (line, n) = self.substitute(self.env, &line, b"[REDACTED]", true)?;
         Ok((line, count.checked_add(n).ok_or(RedactError::Budget)?))
     }
