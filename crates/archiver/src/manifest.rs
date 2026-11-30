@@ -92,7 +92,7 @@ impl Publisher<'_> {
                 self.cancel.clone(),
             )
             .await
-            .map_err(|_| Error::Store)?;
+            .map_err(crate::pipeline::remote_error)?;
         Ok(chain)
     }
 }
@@ -162,7 +162,7 @@ async fn publish_with_index_limit(
                 cancel.clone(),
             )
             .await
-            .map_err(|_| Error::Store)?;
+            .map_err(crate::pipeline::remote_error)?;
         let count = u64::try_from(page.rows).map_err(|_| Error::Budget)?;
         parts.push(Part {
             name,
@@ -204,7 +204,7 @@ async fn publish_with_index_limit(
     store
         .put_manifest(key, &bytes, cancel)
         .await
-        .map_err(|_| Error::Store)
+        .map_err(crate::pipeline::remote_error)
 }
 
 #[cfg(test)]

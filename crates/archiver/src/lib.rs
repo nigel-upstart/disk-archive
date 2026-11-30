@@ -38,6 +38,10 @@ pub enum Error {
     Blocked,
     /// Remote verification or transport failed.
     Store,
+    /// AWS credential resolution failed (for example an expired SSO session), so the final
+    /// attempt was not sent; earlier attempts or requests may have reached S3. Carries no profile, account
+    /// or token values.
+    Credentials,
     /// Optional capture failed; pipeline cleanup completed before reporting it.
     Profiling,
 }

@@ -31,9 +31,19 @@ artifacts explicitly before reclaiming their quota; restart the preparer after t
 One shared SDK client supplies adaptive retries (eight attempts), explicit connect/attempt/overall
 timeouts and stalled-stream protection. Profiles, shared files, environment, SSO and role providers
 remain available; credential-process is deliberately unsupported and excluded by the resolved
-feature gate. Authenticate SSO outside the archiver with `aws sso login`. No storage subprocess
+feature gate. Authenticate SSO outside the archiver with `aws sso login --profile '<profile>'`
+([operator guidance](usage.md#aws-sso-credentials)). No storage subprocess
 backend exists. The shell resolves configuration before constructing this client and must exit
 dry-run before constructing preparers, directories, credentials or network clients.
+
+Failures are value-free classes. The smithy orchestrator reports a credential-provider failure
+as a dispatch failure, so the adapter checks the error source chain for the
+`aws-credential-types` `CredentialsError` type, never message text, and returns
+`StoreError::Credentials`. Everything else stays `Transport`, including identity-cache load
+timeouts (a private SDK type) and multipart transfers whose polled `Failed` status carries no
+cause, because abort must run first. The shell reports `Credentials` separately from `Store`.
+Synthetic regressions use a failing credential provider (no request reaches the mock) and a
+closed loopback port (`Transport`).
 
 TLS uses AWS-LC/rustls and native OS roots. `DISK_ARCHIVE_CA_BUNDLE` adds a bounded PEM bundle
 without disabling native trust or hostname validation; `AWS_CA_BUNDLE` is the read-only fallback.

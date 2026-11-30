@@ -44,6 +44,14 @@ Exact duplicate-API and foldhash-Zlib allowances in deny.toml expire 2027-02-23.
 The macOS-only core-foundation duplicate is required by Hickory's
 system-configuration DNS integration versus rustls-native-certs' security-framework ABI.
 
+## Credential error classification (issue 36)
+
+`disk-archive-storage` declares `aws-credential-types 1.3.1` (Apache-2.0, awslabs/aws-sdk-rust)
+directly, with default features disabled. Its upstream defaults are empty. The crate and version
+were already resolved through aws-config, so the lockfile only gains one dependency edge and
+no package, source or feature changes. It is used only to downcast `CredentialsError`, which
+aws-sdk-s3 and aws-config do not re-export. Track it with the aws-config upgrade cadence.
+
 ## Optional profiling admission (issue 8)
 
 Registry pins checked with `cargo info` on 2026-10-21 (console-api rechecked 2026-10-24):

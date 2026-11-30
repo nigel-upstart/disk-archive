@@ -7,6 +7,7 @@ use std::sync::{
 };
 use std::time::Duration;
 
+use aws_credential_types::provider::error::CredentialsError;
 use aws_sdk_s3::{
     Client,
     config::{BehaviorVersion, Region, retry::RetryConfig, timeout::TimeoutConfig},
@@ -297,7 +298,7 @@ impl SdkStore {
             .server_side_encryption(ServerSideEncryption::Aes256)
             .failed_multipart_upload_policy(FailedMultipartUploadPolicy::AbortUpload)
             .initiate()
-            .map_err(|_| StoreError::Transport)?;
+            .map_err(|error| request_error(&error))?;
         loop {
             if cancel.is_cancelled()
                 || matches!(
@@ -309,6 +310,8 @@ impl SdkStore {
                     self.inner.cleanup_failed.store(true, Ordering::Release);
                     return Err(StoreError::Abort);
                 }
+                // The polled status carries no cause; aborting first is cleanup-critical, so a
+                // multipart credential failure observed here is reported as `Transport`.
                 return Err(if cancel.is_cancelled() {
                     StoreError::Cancelled
                 } else {
@@ -323,7 +326,7 @@ impl SdkStore {
                 () = tokio::time::sleep(Duration::from_millis(10)) => {},
             }
         }
-        let receipt = handle.join().await.map_err(|_| StoreError::Transport)?;
+        let receipt = handle.join().await.map_err(|error| request_error(&error))?;
         expected.version_id = receipt.version_id().map(str::to_owned);
         expected.etag = receipt.e_tag().map(str::to_owned);
         // At least one server selector is mandatory for a request-bound post-PUT HEAD.
@@ -379,7 +382,7 @@ impl SdkStore {
         let receipt = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(StoreError::Cancelled),
-            result = request.send() => result.map_err(|_| StoreError::Transport)?,
+            result = request.send() => result.map_err(|error| request_error(&error))?,
         };
         expected.version_id = receipt.version_id;
         expected.etag = receipt.e_tag;
@@ -412,7 +415,7 @@ impl SdkStore {
             biased;
             () = cancel.cancelled() => return Err(StoreError::Cancelled),
             response = request.send() => response.map_err(|error| {
-                if error.as_service_error().is_some_and(aws_sdk_s3::operation::head_object::HeadObjectError::is_not_found) { StoreError::NotFound } else { StoreError::Transport }
+                if error.as_service_error().is_some_and(aws_sdk_s3::operation::head_object::HeadObjectError::is_not_found) { StoreError::NotFound } else { request_error(&error) }
             })?,
         };
         // Reject ambiguous algorithms rather than guessing which header is authoritative.
@@ -526,7 +529,7 @@ impl ObjectStore for SdkStore {
             let receipt = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return Err(StoreError::Cancelled),
-                result = request.send() => result.map_err(|_| StoreError::Transport)?,
+                result = request.send() => result.map_err(|error| request_error(&error))?,
             };
             if receipt.version_id().is_none() && receipt.e_tag().is_none() {
                 return Err(StoreError::Integrity);
@@ -563,6 +566,22 @@ impl ObjectStore for SdkStore {
             Ok(())
         })
     }
+}
+
+/// Classify an SDK/transfer-manager failure by error type only, never by message text.
+/// The SDK orchestrator reports identity-resolution failures as a dispatch failure, so the
+/// source chain is inspected for the credential provider's error type. Nothing from the
+/// error (including SSO profile, account or token state) is retained or logged.
+/// Identity-cache load timeouts use a private SDK type and remain `Transport`.
+pub(crate) fn request_error(error: &(dyn std::error::Error + 'static)) -> StoreError {
+    let mut current = Some(error);
+    while let Some(error) = current {
+        if error.is::<CredentialsError>() {
+            return StoreError::Credentials;
+        }
+        current = error.source();
+    }
+    StoreError::Transport
 }
 
 fn read_ca(path: PathBuf) -> Result<Vec<u8>, StoreError> {
