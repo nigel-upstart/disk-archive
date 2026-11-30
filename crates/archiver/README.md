@@ -12,8 +12,8 @@ as retained entries/subtrees while other entries continue; this is not a fabrica
 unreadable files. Global depth, identity and byte caps still fail closed, never silently truncate.
 `--env-file`, `--limit` and `--workers` are strict;
 unknown, duplicated or malformed options fail without printing operational values.
-Remote failures report `Error: Credentials` when the SDK credential provider chain fails
-before dispatch (for example an expired SSO session), and `Error: Store` for transport, service
+Remote failures report `Error: Credentials` when the SDK credential provider chain fails for
+the failing request (for example an expired SSO session), and `Error: Store` for transport, service
 and verification failures. Refresh SSO with `aws sso login --profile '<profile>'`; see the
 [SSO operator guidance](../../docs/usage.md#aws-sso-credentials).
 
