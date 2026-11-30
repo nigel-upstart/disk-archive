@@ -138,7 +138,7 @@ impl Keyring {
     /// [`SealError::Crypto`] when the system random generator fails.
     pub fn generate() -> Result<Self, SealError> {
         let mut ring = Self {
-            entries: Vec::new(),
+            entries: Vec::with_capacity(MAX_KEYS),
         };
         ring.rotate()?;
         Ok(ring)
@@ -152,6 +152,9 @@ impl Keyring {
         if self.entries.len() >= MAX_KEYS {
             return Err(SealError::Budget);
         }
+        self.entries
+            .try_reserve_exact(MAX_KEYS - self.entries.len())
+            .map_err(|_| SealError::Budget)?;
         let mut secret = Zeroizing::new([0_u8; KEY_LEN]);
         aws_lc_rs::rand::fill(secret.as_mut_slice()).map_err(|_| SealError::Crypto)?;
         let mut id = [0_u8; KID_LEN];
@@ -319,7 +322,12 @@ impl Keyring {
         context: &[u8],
         max_output: usize,
     ) -> Result<Zeroizing<Vec<u8>>, SealError> {
+        // Restored output never exceeds the encoded input; reserve once so appends
+        // never reallocate and strand earlier plaintext.
         let mut output = Zeroizing::new(Vec::new());
+        output
+            .try_reserve_exact(input.len().min(max_output))
+            .map_err(|_| SealError::Budget)?;
         let mut pos = 0;
         while let Some(start) = find(input.get(pos..).ok_or(SealError::Invalid)?, MARKER_FAMILY)
             .map(|offset| pos + offset)
@@ -372,7 +380,8 @@ impl Keyring {
         if lines.next() != Some(KEY_FILE_HEADER) {
             return Err(SealError::Malformed);
         }
-        let mut entries: Vec<Entry> = Vec::new();
+        // Fixed capacity: growth would relocate and release unwiped key arrays.
+        let mut entries: Vec<Entry> = Vec::with_capacity(MAX_KEYS);
         let mut active_seen = false;
         for line in lines {
             if active_seen || entries.len() >= MAX_KEYS {
@@ -482,7 +491,9 @@ impl Keyring {
         check_private(&file, false)?;
         file.write_all(self.to_key_file().as_bytes())
             .map_err(|_| SealError::KeyFile)?;
-        file.sync_all().map_err(|_| SealError::KeyFile)
+        file.sync_all().map_err(|_| SealError::KeyFile)?;
+        // Persist the directory entry too; the key may be the only copy.
+        dir.sync_all().map_err(|_| SealError::KeyFile)
     }
 }
 

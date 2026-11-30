@@ -26,7 +26,7 @@ redacting.
 | --- | --- | --- |
 | Bucket reader without the key | Learns nothing about flagged values | Learns span count, approximate lengths, labels and key ids |
 | Bucket reader who obtains the key | Learns nothing | Recovers **every** sealed secret in every object sealed under that key |
-| Attacker who modifies or transplants a marker | Not applicable | Recovery fails (authenticated); the marker cannot be silently altered |
+| Attacker who modifies a marker or moves it to another context | Not applicable | Recovery fails (authenticated). Reordering or duplicating valid markers **within the same context** is not detected, because markers are not bound to position. |
 | Operator loses the key without a backup | Not applicable | Equivalent to redaction: the spans are unrecoverable |
 | Key file is discovered by the archiver itself | Not applicable | Refused: key paths inside roots or the work directory are rejected |
 | Undetected secret (scanner miss) | Uploaded | Uploaded. Sealing does not improve detection. |
