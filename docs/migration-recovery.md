@@ -142,10 +142,8 @@ A manifest failure after file processing does not undo already completed deletes
 
 ## Acceptance and visibility boundaries
 
-Synthetic SDK/HTTP tests are not real-S3 or corporate-proxy acceptance. Performance stays
-record-only while the repository is private; the first reviewed gating baseline follows
-publication. Profiling evidence and actual command receipts must come from their implementation
-owners, not this draft. Final independent cross-vendor review of integrated performance/profiling/
-documentation remains open; earlier phase reviews and merged G CI do not supply that approval. Full-history secret/configuration/author auditing and **separate owner
-approval** are prerequisites to any public visibility change. Neither this guide nor autonomous
-reviewed-merge approval authorizes publication.
+Synthetic SDK/HTTP tests are not real-S3 or corporate-proxy acceptance. Record-only
+performance results do not establish a reviewed gating baseline; [issue #7](https://github.com/nigel-upstart/disk-archive/issues/7)
+tracks that work. Final independent cross-vendor review of the integrated code and docs
+remains separate from earlier phase reviews and CI. Public visibility is not evidence of a
+full-history audit, migration validation, or production readiness.

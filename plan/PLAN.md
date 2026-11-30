@@ -11,15 +11,14 @@ optional profiling are merged. Implementation does not close dependent acceptanc
 
 | Work | Remaining acceptance | Authoritative issue |
 | --- | --- | --- |
-| Performance | Review hosted measurements, noise and regression controls. Private runs remain record-only; the first enforcing baseline follows publication. | [7](https://github.com/nigel-upstart/disk-archive/issues/7), [3](https://github.com/nigel-upstart/disk-archive/issues/3) |
+| Performance | Review hosted measurements, runner noise and regression controls before activating the first gating baseline. | [7](https://github.com/nigel-upstart/disk-archive/issues/7), [3](https://github.com/nigel-upstart/disk-archive/issues/3) |
 | Operator docs / reference retirement | Validate draft commands against the integrated CLI using synthetic inputs. Preserve all 16 frozen goldens and provenance; freshly pass the real Rust comparison before deleting the sanitized reference. | [epic](https://github.com/nigel-upstart/disk-archive/issues/1) |
 | PEM redaction | Preserve unrelated records and retain the original on ambiguous boundaries. | [38](https://github.com/nigel-upstart/disk-archive/issues/38) |
 | Encoded redaction | Offset-aware decoded redaction remains follow-up work. Unsupported carriers retain sources and can accumulate a session-JSON backlog; merged blocking controls are not universal scanner completeness. | [18](https://github.com/nigel-upstart/disk-archive/issues/18) |
 | Independent safety review | Final integrated cross-vendor review remains open. Genuine earlier Anthropic reviews do not supply final approval; later OpenAI-routed reviews must not be labeled Anthropic. | [epic](https://github.com/nigel-upstart/disk-archive/issues/1) |
 | Storage external acceptance | Separately authorized synthetic real-S3 conditional-write/checksum/version/cancellation and corporate-proxy tests; no production roots. | [4](https://github.com/nigel-upstart/disk-archive/issues/4), [5](https://github.com/nigel-upstart/disk-archive/issues/5) |
 | Supply chain | Final dependency graph, expiring exceptions, complete gates/SBOM/attestation and acceptance evidence. | [2](https://github.com/nigel-upstart/disk-archive/issues/2), [17](https://github.com/nigel-upstart/disk-archive/issues/17) |
-| History/configuration audit | Entire history, decoded fixtures, author identity, settings and forbidden runtime/configuration artifacts; value-free findings. Staged scanning and safety reviews do not replace this audit. | [epic](https://github.com/nigel-upstart/disk-archive/issues/1) |
-| Publication / baseline | Separate owner approval after audit, then public security/required-check activation and a reviewed public-runner baseline. No publication approval exists. Final plan removal follows audit/public-baseline activation. | [7](https://github.com/nigel-upstart/disk-archive/issues/7), [epic](https://github.com/nigel-upstart/disk-archive/issues/1) |
+| History/configuration audit | Record full-history, decoded-fixture and author audit receipts and confirm repository security settings. Public visibility and staged scanning are not audit evidence. | [epic](https://github.com/nigel-upstart/disk-archive/issues/1) |
 
 [GitHub issues](https://github.com/nigel-upstart/disk-archive/issues) are authoritative.
 Follow [AGENTS.md](../AGENTS.md) for verification, review and operational boundaries.

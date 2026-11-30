@@ -11,13 +11,10 @@
    have been removed; authoritative GitHub issues and the concise remaining-blocker table replace them.
 3. **Durable decisions move out.** Anything that should outlive implementation goes into
    `docs/adr/`, `docs/design.md`, `AGENTS.md`, or `README.md` before its plan entry is deleted.
-4. **Final removal follows audit/public-baseline activation.** Keep unfinished audit, approval
-   and public-baseline blockers accurate until those stages complete, then delete `plan/`.
-   The repository stays private until the full-history audit and separate owner publication
-   approval. Private performance runs are record-only; issue #7's first gating baseline follows
-   publication. Lasting acceptance tracking remains in GitHub, not this directory.
-5. **No user-specific values.** The repository will be public. Bucket names, profiles, account IDs,
-   emails, and home-directory paths belong only in a local, gitignored `.env`.
+4. **Remove this directory once it is no longer needed.** Track lasting acceptance in GitHub.
+   Public visibility does not replace the audit or the reviewed performance baseline in #7.
+5. **No user-specific values.** Bucket names, profiles, account IDs, emails, and home-directory
+   paths belong only in a local, gitignored `.env`.
 
 ## GitHub issues are the source of truth
 
@@ -36,6 +33,6 @@ gh pr list    -R nigel-upstart/disk-archive --state open
 git fetch --all --prune && git log --oneline origin/main | head
 ```
 
-Then open `PLAN.md`, find the earliest wave with open rows, check each open PR's review-loop
-status, and continue from there. Every change must pass `/skill:pr-review-loop` before it is
+Then open `PLAN.md`, check the linked issues and each open PR's review-loop status, and
+continue from there. Every change must pass `/skill:pr-review-loop` before it is
 considered green.
