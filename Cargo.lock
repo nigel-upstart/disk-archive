@@ -1521,6 +1521,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "disk-archive-sealing"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "base64 0.23.1",
+ "disk-archive-scanner",
+ "rustix",
+ "serde_json",
+ "tempfile",
+ "zeroize",
+]
+
+[[package]]
 name = "disk-archive-storage"
 version = "0.1.0"
 dependencies = [
