@@ -2,7 +2,9 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
 import tomllib
 
@@ -39,8 +41,24 @@ def fingerprint(lock: dict) -> str:
     return hashlib.sha256(payload).hexdigest()
 
 
+def portable_workspace(metadata: dict, environment: dict) -> bool:
+    """Only the audited generic SSE4.2/NEON source recipe can omit the host CPU."""
+    overrides = ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CFLAGS", "CXXFLAGS", "CC", "CXX",
+                 "CMAKE_TOOLCHAIN_FILE", "HYPERSCAN_ROOT", "VECTORSCAN_BUILD_FROM_SOURCE")
+    if any(environment.get(name) for name in overrides):
+        return False
+    packages = {package["id"]: package for package in metadata["packages"]}
+    native = [node for node in metadata["resolve"]["nodes"]
+              if packages[node["id"]]["name"] in {"kingfisher-vectorscan", "kingfisher-vectorscan-sys"}]
+    return len(native) == 2 and all(packages[node["id"]]["version"] == "0.1.4"
+                                   and set(node["features"]) == {"build-from-source"} for node in native)
+
+
 if __name__ == "__main__":
     try:
+        if sys.argv[1:] == ["--portable-workspace"]:
+            graph = json.loads(subprocess.check_output(["cargo", "metadata", "--format-version", "1", "--all-features", "--locked"]))
+            sys.exit(0 if portable_workspace(graph, os.environ) else 1)
         print(fingerprint(tomllib.loads(Path(sys.argv[1]).read_text())))
-    except (KeyError, ValueError, OSError, IndexError):
+    except (KeyError, ValueError, OSError, IndexError, subprocess.CalledProcessError):
         sys.exit("native dependency fingerprint failed")

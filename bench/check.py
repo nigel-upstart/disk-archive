@@ -51,7 +51,7 @@ def diagnostic(stage: str, binary_bytes: int | None, exit_status: int | None) ->
     return "Actual collector diagnostic: " + json.dumps(dict(stage=stage, binary_bytes=binary_bytes, exit_status=exit_status), sort_keys=True)
 
 
-def check(*, coverage: bool = False) -> None:
+def check(*, coverage_binary: Path | None = None) -> None:
     root = Path(__file__).resolve().parents[1]
     stage, binary_bytes = "fixture", None
     try:
@@ -59,10 +59,9 @@ def check(*, coverage: bool = False) -> None:
             temporary = Path(owned)
             inputs, output = temporary / "corpus", temporary / "receipt.json"
             corpus(inputs)
-            if coverage:
+            if coverage_binary is not None:
                 stage = "instrumented-execution"
-                command = ["cargo", "llvm-cov", "run", "--no-report", "--all-features", "--locked", "-p", "disk-archive-benchmarks",
-                           "--bin", "perf-pipeline", "--", "--corpus", str(inputs), "--output", str(output)]
+                command = [str(coverage_binary), "--corpus", str(inputs), "--output", str(output)]
             else:
                 stage = "cargo-build"
                 built = subprocess.run(["cargo", "build", "--workspace", "--all-features", "--locked", "--bins", "--message-format=json"],
@@ -86,9 +85,9 @@ def check(*, coverage: bool = False) -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--coverage", action="store_true")
+    parser.add_argument("--coverage-binary", type=Path, help="Cargo-selected instrumented perf-pipeline executable")
     args = parser.parse_args()
     try:
-        check(coverage=args.coverage)
+        check(coverage_binary=args.coverage_binary)
     except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError):
         sys.exit("actual collector validation failed; diagnostics suppressed")
