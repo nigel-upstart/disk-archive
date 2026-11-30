@@ -59,9 +59,8 @@ in-process with the Rust SDK. It does not read the AWS CLI's cached role credent
 working `aws sts get-caller-identity` is **not** proof that the archiver can authenticate.
 
 - `Error: Credentials` means the SDK credential provider chain could not produce credentials
-  before any S3 request was sent. Typical causes are an expired, missing or rejected SSO session,
-  or a profile the SDK cannot use (for example `credential_process`). Files whose upload failed
-  this way are retained, not deleted. Run `aws sso login --profile '<profile>'` and rerun.
+  before any S3 request was sent. Typical causes are an expired, missing or rejected SSO session.
+  Files whose upload failed this way are retained, not deleted. Run `aws sso login --profile '<profile>'` and rerun.
 - `Error: Store` remains the class for network, TLS, timeout and S3 service failures, including
   an unreachable SSO portal whose credential lookup outlasts the S3 operation timeout.
 - Legacy-format profiles (`sso_start_url` set directly, with no `sso_session`) cannot refresh
