@@ -138,6 +138,48 @@ fn options() -> Options {
     }
 }
 
+#[tokio::test]
+async fn ambiguous_pem_retains_original_without_rewrite_upload_or_unlink()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::MetadataExt as _;
+    let begin = concat!("-----", "BEGIN ");
+    let mut over_limit = format!("{begin}PRIVATE KEY-----").into_bytes();
+    over_limit.extend(std::iter::repeat_n(b'A', 20_001));
+    over_limit.extend_from_slice(b"-----END PRIVATE KEY-----tail\n{\"keep\":true}\n");
+    for input in [
+        format!("{{\"keep\":true}}\n{begin}PRIVATE KEY-----\nYm9keQ==\n").into_bytes(),
+        format!("{begin}RSA PRIVATE KEY-----\nYm9keQ==\n-----END EC PRIVATE KEY-----\n").into_bytes(),
+        format!("{{\"key\":\"{begin}PRIVATE KEY-----\"}}\n{{\"keep\":true}}\n{{\"key\":\"-----END PRIVATE KEY-----\"}}\n").into_bytes(),
+        over_limit,
+    ] {
+        let fixture = Fixture::new(1)?;
+        let path = fixture.root.join("0.jsonl");
+        tokio::fs::write(&path, &input).await?;
+        let before = tokio::fs::metadata(&path).await?;
+        let store = Arc::new(fixture.store());
+        let services = fixture.services(store.clone(), Arc::new(SyntheticScanner))?;
+        let report = pipeline::run(
+            Arc::new(fixture.config()?), options(), services, CancellationToken::new(),
+        ).await?;
+        assert_eq!(report.retained, 1);
+        assert_eq!(report.deleted, 0);
+        assert_eq!(store.started.load(Ordering::SeqCst), 0);
+        assert_eq!(store.puts.load(Ordering::SeqCst), 0);
+        let after = tokio::fs::metadata(&path).await?;
+        assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+        assert_eq!(after.modified()?, before.modified()?);
+        assert!(tokio::fs::read(&path).await?.eq(&input));
+        let pool = BlockingPool::new(1)?;
+        let database = fixture.work.join("state.sqlite");
+        let rows = pool.run(&CancellationToken::new(), move || read_rows(database)).await?;
+        let row = rows.first().ok_or(Error::Worker)?;
+        assert_eq!(rows.len(), 1);
+        assert!(row.status == disk_archive::state::Status::Blocked);
+        assert!(row.expected.is_none());
+    }
+    Ok(())
+}
+
 struct SyntheticScanner;
 impl ScanEngine for SyntheticScanner {
     fn scan(

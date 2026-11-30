@@ -127,6 +127,7 @@ impl Config {
             "MIN_AGE_DAYS",
             "WORKERS",
             "MAX_LINE_BYTES",
+            "MAX_PEM_BYTES",
             "MAX_OUTPUT_LINE_BYTES",
             "MAX_FINDINGS",
             "MAX_FINDING_BYTES",
@@ -180,6 +181,7 @@ impl Config {
             )?,
             redaction: Limits {
                 max_line_bytes: settings.size("MAX_LINE_BYTES", 1_048_576, 16_777_216)?,
+                max_pem_bytes: settings.size("MAX_PEM_BYTES", 20_000, 16_777_216)?,
                 max_output_line_bytes: settings.size(
                     "MAX_OUTPUT_LINE_BYTES",
                     4_194_304,

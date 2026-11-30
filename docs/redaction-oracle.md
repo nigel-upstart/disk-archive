@@ -11,6 +11,16 @@ in place until the relocated Rust comparison freshly passes; no removal is final
 They do not establish scanner recall, encoded-secret coverage, full pipeline parity, upload
 integrity, deletion safety or performance equivalence.
 
+Issue [#38](https://github.com/nigel-upstart/disk-archive/issues/38) intentionally
+changes three legacy expectations in the Rust comparison, leaving the frozen files
+and sanitized Python reference unchanged. `unterminated-pem` now returns the
+value-free `PemBoundary` error instead of accepting EOF as a boundary.
+`multiline-pem` is rejected because its invented hyphenated body is not base64;
+`drop-precedes-pem` is rejected because its explicit line drop overlaps a PEM span.
+Independent synthetic Rust regressions exercise valid base64-shaped multiline
+blocks, exact prefix/suffix preservation, JSONL records and the blocked pipeline.
+These exceptions are safety differences, not Python/Rust output parity claims.
+
 ## Reproducible provenance
 
 The sanitized source/fixture import is commit
