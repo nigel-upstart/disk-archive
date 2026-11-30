@@ -25,6 +25,11 @@ if ! printf '#include <boost/version.hpp>\n' | c++ "${boost_args[@]}" -E -x c++ 
 	printf 'Missing Boost headers; install boost/libboost-dev or set BOOST_ROOT.\n' >&2
 	exit 1
 fi
+# Repository tooling uses tomllib and zip(strict=True); check before importing either.
+if ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))'; then
+	printf 'Python 3.11+ is required for repository tooling; found %s.\n' "$(python3 -V 2>&1)" >&2
+	exit 1
+fi
 python3 scripts/policy.py toolchain
 if ! cargo llvm-cov show-env --sh >/dev/null 2>&1; then
 	printf 'Missing matching LLVM coverage tools. Install rustup component llvm-tools-preview, or set LLVM_COV and LLVM_PROFDATA to tools matching rustc -vV.\n' >&2

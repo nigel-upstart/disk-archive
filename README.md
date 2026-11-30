@@ -54,6 +54,9 @@ discovery, scanning, verification, upload, recovery, and deletion behavior, with
 the intended safety improvements. Real-S3 acceptance and migration guidance remain
 work to complete.
 
+Repository tooling requires Python 3.11+ (`task doctor` checks it); the legacy
+reference has its own 3.12+ requirement.
+
 For a local CLI smoke test, first install the pinned development tools and native
 prerequisites described by `task doctor`, then run:
 

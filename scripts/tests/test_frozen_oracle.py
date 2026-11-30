@@ -19,7 +19,7 @@ SPEC.loader.exec_module(oracle)
 
 class FrozenOracleTests(unittest.TestCase):
     def documents(self):
-        return [json.loads((oracle.FIXTURES / name).read_bytes()) for name in oracle.SHA256]
+        return [json.loads((oracle.FIXTURES / name).read_bytes()) for name in ("cases.json", "expected.json")]
 
     def test_all_16_exact_frozen_cases(self):
         self.assertEqual(oracle.check(), 16)
