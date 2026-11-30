@@ -40,6 +40,9 @@ pub enum StoreError {
     Cancelled,
     /// SDK transport/service failure after configured retries.
     Transport,
+    /// The SDK credential provider chain failed to resolve an identity before dispatch
+    /// (for example an expired or missing SSO session). No request reached the service.
+    Credentials,
     /// Checksum-enabled HEAD returned a genuine service `NotFound`, not a transport failure.
     NotFound,
     /// Required remote checksum/metadata/encryption/version evidence mismatched.

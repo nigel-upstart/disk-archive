@@ -1525,6 +1525,7 @@ name = "disk-archive-storage"
 version = "0.1.0"
 dependencies = [
  "aws-config",
+ "aws-credential-types",
  "aws-sdk-s3",
  "aws-sdk-s3-transfer-manager",
  "aws-smithy-http-client",

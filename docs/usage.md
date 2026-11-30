@@ -46,6 +46,31 @@ not part of dry-run. Native OS roots remain enabled with a CA bundle, and hostna
 is never disabled. Corporate proxy/keychain acceptance remains separate. Ambient
 `AWS_ENDPOINT_URL*` settings are rejected; production endpoint/TLS bypass flags do not exist.
 
+### AWS SSO credentials
+
+Refresh SSO before every mutable run, and before scheduling unattended runs:
+
+```sh
+aws sso login --profile '<profile>'
+```
+
+Use the same profile name as `DISK_ARCHIVE_AWS_PROFILE`. The archiver resolves credentials
+in-process with the Rust SDK. It does not read the AWS CLI's cached role credentials, so a
+working `aws sts get-caller-identity` is **not** proof that the archiver can authenticate.
+
+- `Error: Credentials` means the SDK credential provider chain could not produce credentials
+  before any S3 request was sent. Typical causes are an expired, missing or rejected SSO session,
+  or a profile the SDK cannot use (for example `credential_process`). Files whose upload failed
+  this way are retained, not deleted. Run `aws sso login --profile '<profile>'` and rerun.
+- `Error: Store` remains the class for network, TLS, timeout and S3 service failures, including
+  an unreachable SSO portal whose credential lookup outlasts the S3 operation timeout.
+- Legacy-format profiles (`sso_start_url` set directly, with no `sso_session`) cannot refresh
+  their token. The SDK sends the cached token to the SSO portal without checking its local
+  expiry, while the AWS CLI rejects an expired legacy token locally. Prefer an `sso_session`
+  profile, which the SDK refreshes while its registration is valid.
+- Neither error prints profile, account, role, token or bucket values. Do not paste the SSO
+  cache, `aws configure export-credentials` output or exported credentials into reports.
+
 ## Metadata-only dry-run
 
 Once the merged CLI is validated, these are the intended invocations for an already-built

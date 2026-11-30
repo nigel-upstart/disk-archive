@@ -227,7 +227,8 @@ struct UnitStore {
     manifests: AtomicUsize,
     heads: AtomicUsize,
     // 0: cancel before put; 1: cancel after remote commit; 2: return verified token but cancel;
-    // 3: corrupt actual HEAD checksum; MAX: normal. This is not an HTTP transport mock.
+    // 3: corrupt actual HEAD checksum; 4: every remote write fails credential resolution
+    // before dispatch; MAX: normal. This is not an HTTP transport mock.
     fault: AtomicUsize,
     database: PathBuf,
     delay: Duration,
@@ -246,6 +247,9 @@ impl ObjectStore for UnitStore {
             self.started.fetch_add(1, Ordering::SeqCst);
             if cancel.is_cancelled() {
                 return Err(StoreError::Cancelled);
+            }
+            if self.fault.load(Ordering::SeqCst) == 4 {
+                return Err(StoreError::Credentials);
             }
             let path = self.database.clone();
             let expected = upload.expected().clone();
@@ -370,6 +374,9 @@ impl ObjectStore for UnitStore {
         }
         if bytes.len() > disk_archive::state::MAX_MANIFEST_PAGE {
             return Box::pin(std::future::ready(Err(StoreError::Budget)));
+        }
+        if self.fault.load(Ordering::SeqCst) == 4 {
+            return Box::pin(std::future::ready(Err(StoreError::Credentials)));
         }
         // Count completed root manifests, not their data/index objects. The real SDK test
         // separately validates every uploaded page against the actual transport payload cap.
@@ -735,6 +742,29 @@ async fn checksum_mismatch_and_source_change_never_unlink() -> Result<(), Box<dy
         assert_eq!(report.retained, 1);
         assert_eq!(fixture.remaining()?, 1);
     }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn credential_resolution_failure_is_a_distinct_run_error_and_never_unlinks()
+-> Result<(), Box<dyn std::error::Error>> {
+    // Issue 36: previously indistinguishable from transport and reported as `Store`.
+    let fixture = Fixture::new(1)?;
+    let store = Arc::new(fixture.store());
+    store.fault.store(4, Ordering::SeqCst);
+    let services = fixture.services(store.clone(), Arc::new(SyntheticScanner))?;
+    let result = pipeline::run(
+        Arc::new(fixture.config()?),
+        options(),
+        services,
+        CancellationToken::new(),
+    )
+    .await;
+    assert_eq!(result.err(), Some(Error::Credentials));
+    assert_eq!(Error::Credentials.to_string(), "Credentials");
+    assert_eq!(store.puts.load(Ordering::SeqCst), 0);
+    assert_eq!(store.manifests.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.remaining()?, 1);
     Ok(())
 }
 

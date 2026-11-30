@@ -889,7 +889,16 @@ fn storage_error(error: StoreError) -> Error {
         StoreError::Cancelled => Error::Cancelled,
         StoreError::SourceChanged => Error::SourceChanged,
         StoreError::Budget => Error::Budget,
-        _ => Error::Store,
+        error => remote_error(error),
+    }
+}
+
+/// Remote-operation failure class; only credential resolution is reported separately.
+pub(crate) fn remote_error(error: StoreError) -> Error {
+    if error == StoreError::Credentials {
+        Error::Credentials
+    } else {
+        Error::Store
     }
 }
 
