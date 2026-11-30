@@ -90,6 +90,7 @@ impl Fixture {
             fault: AtomicUsize::new(usize::MAX),
             database: self.work.join("state.sqlite"),
             delay: Duration::ZERO,
+            upload_gate: None,
             verify_delay: Duration::ZERO,
             mutation: None,
         }
@@ -211,6 +212,12 @@ impl ScanEngine for FallbackScanner {
     }
 }
 
+#[derive(Default)]
+struct UploadGate {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
 struct UnitStore {
     objects: Mutex<BTreeMap<String, ExpectedUpload>>,
     puts: AtomicUsize,
@@ -224,6 +231,7 @@ struct UnitStore {
     fault: AtomicUsize,
     database: PathBuf,
     delay: Duration,
+    upload_gate: Option<Arc<UploadGate>>,
     verify_delay: Duration,
     mutation: Option<PathBuf>,
 }
@@ -267,6 +275,10 @@ impl ObjectStore for UnitStore {
             if fault == 0 {
                 cancel.cancel();
                 return Err(StoreError::Cancelled);
+            }
+            if let Some(gate) = &self.upload_gate {
+                gate.entered.notify_one();
+                gate.release.notified().await;
             }
             tokio::time::sleep(self.delay).await;
             self.puts.fetch_add(1, Ordering::SeqCst);
@@ -947,6 +959,183 @@ async fn transient_resume_head_is_not_absence_and_changed_source_keeps_intent()
         current.first().and_then(|r| r.expected.as_ref())
     );
     assert_eq!(fixture.remaining()?, 1);
+    Ok(())
+}
+
+#[cfg(feature = "profiling")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn profiler_initialization_failure_drains_services_without_admitting_mutation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = Fixture::new(1)?;
+    let output = fixture.base.join("existing-profile");
+    tokio::fs::write(&output, b"do not overwrite").await?;
+    let store = Arc::new(fixture.store());
+    let services = fixture.services(store.clone(), Arc::new(SyntheticScanner))?;
+    let counters = services.counters.clone();
+    let result = pipeline::run_profiled(
+        Arc::new(fixture.config()?),
+        options(),
+        services,
+        CancellationToken::new(),
+        disk_archive::profile::Request::Trace(output.clone()),
+    )
+    .await;
+    assert!(matches!(result, Err(Error::Profiling)));
+    assert_eq!(fixture.remaining()?, 1);
+    assert!(tokio::fs::metadata(&fixture.work).await.is_err());
+    assert_eq!(store.puts.load(Ordering::SeqCst), 0);
+    assert_eq!(store.drains.load(Ordering::SeqCst), 1);
+    assert!(counters.snapshot().is_ok());
+    assert_eq!(tokio::fs::read(output).await?, b"do not overwrite");
+    Ok(())
+}
+
+#[cfg(feature = "profiling")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn capture_cannot_create_files_in_work_or_source_namespaces()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = Fixture::new(1)?;
+    let work = fixture.work.clone();
+    let store = Arc::new(fixture.store());
+    let pool = BlockingPool::new(1)?;
+    let output = pool
+        .run(&CancellationToken::new(), move || {
+            drop(disk_archive::work::Work::acquire(&work)?);
+            Ok(work.join("state.sqlite"))
+        })
+        .await?;
+    let alias = fixture.base.join("source-alias");
+    let root = fixture.root.clone();
+    let aliased_output = pool
+        .run(&CancellationToken::new(), move || {
+            std::os::unix::fs::symlink(root, &alias).map_err(|_| Error::Io)?;
+            Ok(alias.join("diagnostics.json"))
+        })
+        .await?;
+    let directory_syntax = [
+        (
+            fixture.base.join("trailing.json/"),
+            fixture.base.join("trailing.json"),
+        ),
+        (
+            fixture.base.join("dot.json/."),
+            fixture.base.join("dot.json"),
+        ),
+    ];
+    let forbidden = [
+        (output.clone(), output),
+        (aliased_output.clone(), aliased_output),
+    ];
+    for (path, absent) in forbidden.into_iter().chain(directory_syntax) {
+        let services = fixture.services(store.clone(), Arc::new(SyntheticScanner))?;
+        let result = pipeline::run_profiled(
+            Arc::new(fixture.config()?),
+            options(),
+            services,
+            CancellationToken::new(),
+            disk_archive::profile::Request::Trace(path),
+        )
+        .await;
+        assert!(matches!(result, Err(Error::Profiling)));
+        assert!(!tokio::fs::try_exists(absent).await?);
+    }
+    assert_eq!(fixture.remaining()?, 1);
+    assert_eq!(store.puts.load(Ordering::SeqCst), 0);
+    assert_eq!(store.drains.load(Ordering::SeqCst), 4);
+    Ok(())
+}
+
+#[cfg(all(feature = "profiling-console", tokio_unstable))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn occupied_console_port_drains_without_admitting_mutation()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = Fixture::new(1)?;
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 6669)).await?;
+    let store = Arc::new(fixture.store());
+    let services = fixture.services(store.clone(), Arc::new(SyntheticScanner))?;
+    let result = pipeline::run_profiled(
+        Arc::new(fixture.config()?),
+        options(),
+        services,
+        CancellationToken::new(),
+        disk_archive::profile::Request::Console,
+    )
+    .await;
+    drop(listener);
+    assert!(matches!(result, Err(Error::Profiling)));
+    assert!(!tokio::fs::try_exists(&fixture.work).await?);
+    assert_eq!(fixture.remaining()?, 1);
+    assert_eq!(store.puts.load(Ordering::SeqCst), 0);
+    assert_eq!(store.drains.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+#[cfg(feature = "profiling")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn profiled_waiter_drop_preserves_capture_until_ownership_and_bodies_drain()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = Fixture::new(1)?;
+    let output = fixture.base.join("trace.json");
+    let gate = Arc::new(UploadGate::default());
+    let mut held = fixture.store();
+    held.upload_gate = Some(gate.clone());
+    let store = Arc::new(held);
+    let services = fixture.services(store.clone(), Arc::new(SyntheticScanner))?;
+    let counters = services.counters.clone();
+    let waiter = tokio::spawn(pipeline::run_profiled(
+        Arc::new(fixture.config()?),
+        options(),
+        services,
+        CancellationToken::new(),
+        disk_archive::profile::Request::Trace(output.clone()),
+    ));
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified()).await?;
+    assert_eq!(tokio::fs::metadata(&output).await?.len(), 0);
+    waiter.abort();
+    let _ = waiter.await;
+    assert!(counters.snapshot().is_err());
+    let pool = BlockingPool::new(1)?;
+    let work = fixture.work.clone();
+    assert!(matches!(
+        pool.run(&CancellationToken::new(), move || {
+            disk_archive::work::Work::acquire(&work)
+        })
+        .await,
+        Err(Error::Locked)
+    ));
+    gate.release.notify_one();
+    // The trace is finalized after ownership is released and is written
+    // incrementally, so a non-empty file can still be partial. Wait until the
+    // detached finish has produced a complete JSON artifact.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if tokio::fs::read(&output)
+                .await
+                .is_ok_and(|bytes| serde_json::from_slice::<Vec<serde_json::Value>>(&bytes).is_ok())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await?;
+    assert_eq!(store.drains.load(Ordering::SeqCst), 1);
+    assert!(counters.snapshot().is_ok());
+    let work = fixture.work.clone();
+    drop(
+        pool.run(&CancellationToken::new(), move || {
+            disk_archive::work::Work::acquire(&work)
+        })
+        .await?,
+    );
+    assert_eq!(fixture.remaining()?, 1);
+    let bytes = tokio::fs::read(output).await?;
+    let events: Vec<serde_json::Value> = serde_json::from_slice(&bytes)?;
+    assert!(events.iter().any(|e| e["name"] == "upload"));
+    assert!(!String::from_utf8_lossy(&bytes).contains("synthetic-secret-value"));
+    assert!(
+        !String::from_utf8_lossy(&bytes).contains(&fixture.base.to_string_lossy().into_owned())
+    );
     Ok(())
 }
 

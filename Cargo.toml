@@ -35,7 +35,10 @@ opt-level = "s"
 [workspace.lints.rust]
 unsafe_code = "forbid"
 missing_docs = "deny"
-unexpected_cfgs = { level = "deny", check-cfg = ['cfg(verus_only)'] }
+unexpected_cfgs = { level = "deny", check-cfg = [
+  'cfg(verus_only)',
+  'cfg(tokio_unstable)',
+] }
 
 [workspace.lints.clippy]
 all = { level = "deny", priority = -1 }

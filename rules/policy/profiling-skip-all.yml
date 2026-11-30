@@ -1,0 +1,34 @@
+id: profiling-skip-all
+language: Rust
+severity: error
+message: Instrumentation must begin with skip_all and explicitly select only safe fields.
+files:
+  - "crates/**/*.rs"
+rule:
+  kind: attribute_item
+  has:
+    stopBy: end
+    all:
+      - any:
+          - kind: identifier
+          - kind: scoped_identifier
+      - regex: '(^|::\s*)instrument$'
+      - any:
+          - inside:
+              kind: attribute
+          - inside:
+              kind: token_tree
+              inside:
+                kind: attribute
+                regex: '^cfg_attr\s*\('
+                stopBy: end
+              any:
+                - inside:
+                    kind: attribute
+                - follows:
+                    kind: identifier
+                    regex: '^cfg_attr$'
+      - not:
+          precedes:
+            kind: token_tree
+            regex: '^\(\s*skip_all\s*[,)]'

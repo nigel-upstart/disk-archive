@@ -37,18 +37,31 @@ def executable(arguments, target, kind="bin"):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--audit", action="store_true")
+    parser.add_argument("--profiling", action="store_true")
+    parser.add_argument("--dry-run-audit", action="store_true")
     args = parser.parse_args()
+    if args.dry_run_audit and (not args.profiling or args.audit):
+        parser.error("--dry-run-audit requires --profiling and cannot be combined with --audit")
     if args.audit:
         # Reuse task check's workspace/all-features graph, not a narrower SDK/native build.
         binary = executable(["test", "--workspace", "--all-features", "--locked", "--no-run"], "pipeline", "test")
         subprocess.run([sys.executable, "-B", str(TESTS / "audit_processes.py"),
                         "--binary", binary], cwd=ROOT, check=True)
     else:
-        binary = executable(["build", "--workspace", "--all-features", "--bins", "--locked"], "disk-archive")
+        if args.profiling:
+            # Reuse the all-feature build graph for the CLI and the collector.
+            build = ["build", "--workspace", "--all-features", "--bins", "--locked"]
+        else:
+            # The negative control must use a binary without profiling features.
+            build = ["build", "-p", "disk-archive", "--bin", "disk-archive", "--locked"]
+        binary = executable(build, "disk-archive")
         subprocess.run([sys.executable, "-B", str(TESTS / "cli.py"),
-                        "--binary", binary], cwd=ROOT, check=True)
+                        "--binary", binary, *(["--profiling"] if args.profiling else [])], cwd=ROOT, check=True)
         subprocess.run([sys.executable, "-B", str(TESTS / "audit_processes.py"),
                         "--self-test"], cwd=ROOT, check=True)
+        if args.dry_run_audit:
+            subprocess.run([sys.executable, "-B", str(ROOT / "scripts/profile-dry-run.py"),
+                            "--binary", binary], cwd=ROOT, check=True)
     return 0
 
 

@@ -1,0 +1,14 @@
+id: profiling-skip-all
+valid:
+  - "#[tracing::instrument(skip_all, fields(file_id = 1))] async fn f(input: String) {}"
+  - "#[cfg_attr(feature = \"profiling\", tracing::instrument(skip_all))] async fn f(input: String) {}"
+  - '#[doc = "prefer instrument(skip_all)"] async fn f(input: String) {}'
+  - '#[cfg_attr(feature = "profiling", cfg_attr(unix, tracing::instrument(skip_all)))] async fn f(input: String) {}'
+invalid:
+  - '#[cfg_attr(feature = "profiling", cfg_attr(unix, tracing::instrument))] async fn f(input: String) {}'
+  - '#[tracing::instrument(parent = &skip_all)] async fn f(input: String) {}'
+  - "#[tracing::instrument(skip(skip_all))] async fn f(skip_all: String, input: String) {}"
+  - '#[cfg_attr(feature = "profiling", tracing::instrument(skip(skip_all)))] async fn f(skip_all: String, input: String) {}'
+  - "#[tracing::instrument] async fn f(input: String) {}"
+  - "#[tracing::instrument(fields(file_id = 1))] async fn f(input: String) {}"
+  - "#[cfg_attr(feature = \"profiling\", tracing::instrument(skip(input)))] async fn f(input: String, other: String) {}"

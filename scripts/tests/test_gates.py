@@ -315,13 +315,19 @@ class AuditBuildTests(unittest.TestCase):
             self.assertEqual(json.loads((root / "arguments.json").read_text()), self.GRAPH)
             return result
 
-    def archiver_run(self, messages, status=0, audit=True):
+    def archiver_run(self, messages, status=0, audit=True, profiling=False):
         spec = importlib.util.spec_from_file_location("archiver_runner", ROOT / "crates/archiver/tests/run.py")
         runner = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(runner)
         completed = subprocess.CompletedProcess([], status, "\n".join(json.dumps(message) for message in messages))
-        expected = self.GRAPH if audit else ["build", "--workspace", "--all-features", "--bins", "--locked", "--message-format=json"]
-        with patch.object(runner.sys, "argv", ["run.py", *(["--audit"] if audit else [])]), patch.object(runner.subprocess, "run", return_value=completed) as run:
+        if audit:
+            expected = self.GRAPH
+        elif profiling:
+            expected = ["build", "--workspace", "--all-features", "--bins", "--locked", "--message-format=json"]
+        else:
+            expected = ["build", "-p", "disk-archive", "--bin", "disk-archive", "--locked", "--message-format=json"]
+        args = ["run.py", *(["--audit"] if audit else []), *(["--profiling"] if profiling else [])]
+        with patch.object(runner.sys, "argv", args), patch.object(runner.subprocess, "run", return_value=completed) as run:
             try:
                 runner.main()
             except RuntimeError:
@@ -366,13 +372,16 @@ class AuditBuildTests(unittest.TestCase):
             with self.subTest(messages=messages, status=status), self.assertRaises(RuntimeError):
                 self.archiver_run(messages, status)
 
-    def test_regular_cli_uses_workspace_feature_union(self):
+    def test_cli_checks_real_default_and_reuses_the_workspace_graph_for_profiling(self):
         good = self.artifact("disk-archive", kind="bin")
-        calls = self.archiver_run([good], audit=False)
-        self.assertEqual(len(calls), 3)
-        self.assertIn("cli.py", calls[1].args[0][2])
-        self.assertEqual(calls[1].args[0][-2:], ["--binary", good["executable"]])
-        self.assertEqual(calls[2].args[0][-1], "--self-test")
+        for profiling in (False, True):
+            with self.subTest(profiling=profiling):
+                calls = self.archiver_run([good], audit=False, profiling=profiling)
+                self.assertEqual(len(calls), 3)
+                self.assertIn("cli.py", calls[1].args[0][2])
+                self.assertEqual(calls[1].args[0][3:], ["--binary", good["executable"],
+                                                      *(["--profiling"] if profiling else [])])
+                self.assertEqual(calls[2].args[0][-1], "--self-test")
 
 
 class QuietTests(unittest.TestCase):

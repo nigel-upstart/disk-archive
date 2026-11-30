@@ -23,6 +23,8 @@ test)
 	cargo test --workspace --doc --all-features --locked
 	python3 -B -m unittest discover -s scripts/tests -v
 	python3 -B crates/archiver/tests/run.py
+	python3 -B crates/archiver/tests/run.py --profiling
+	python3 scripts/profile-default.py
 	python3 -B -m unittest discover -s bench -v
 	python3 -B bench/check.py
 	;;
