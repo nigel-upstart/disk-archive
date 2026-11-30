@@ -6,21 +6,21 @@
 ## Lifecycle rules
 
 1. **Delete as you go.** A PR that completes a row in [`PLAN.md`](PLAN.md) deletes that row in
-   the same PR. A PR that closes a GitHub issue runs `git rm` on its mirror in [`issues/`](issues/).
-2. **Delete on drift.** If a file here no longer matches what was decided (in the GitHub issue, an
-   ADR, or the code), fix it in the same PR or `git rm` it. Never leave stale guidance behind.
+   the same implementation PR, not a separate status-only push.
+2. **Delete on drift.** Fix or delete stale guidance in the same PR. Copied issue specifications
+   have been removed; authoritative GitHub issues and the concise remaining-blocker table replace them.
 3. **Durable decisions move out.** Anything that should outlive implementation goes into
    `docs/adr/`, `docs/design.md`, `AGENTS.md`, or `README.md` before its plan entry is deleted.
-4. **The directory goes away before publication.** Delete `plan/` entirely before or as part of
-   the final private pre-publish cleanup/audit. Do not wait for epic #1 to close: its #7 baseline
-   intentionally follows publication. Keep all remaining work in the authoritative GitHub issues.
-5. **No user-specific values.** The repository will be public. Bucket names, profiles, account IDs,
-   emails, and home-directory paths belong only in a local, gitignored `.env`.
+4. **Remove this directory once it is no longer needed.** Track lasting acceptance in GitHub.
+   Public visibility does not replace the audit or the reviewed performance baseline in #7.
+5. **No user-specific values.** Bucket names, profiles, account IDs, emails, and home-directory
+   paths belong only in a local, gitignored `.env`.
 
 ## GitHub issues are the source of truth
 
-The files in `issues/` mirror GitHub issues #1–#8 and are synchronized when their requirements change. If an issue and its
-mirror disagree, the issue wins, and the mirror should be fixed or deleted.
+[GitHub issues](https://github.com/nigel-upstart/disk-archive/issues) hold requirements and
+acceptance evidence. Do not recreate local mirrors; summarize only unfinished sequencing blockers
+in `PLAN.md` and link to the authoritative issue.
 
 ## Resuming after a restart
 
@@ -33,6 +33,6 @@ gh pr list    -R nigel-upstart/disk-archive --state open
 git fetch --all --prune && git log --oneline origin/main | head
 ```
 
-Then open `PLAN.md`, find the earliest wave with open rows, check each open PR's review-loop
-status, and continue from there. Every change must pass `/skill:pr-review-loop` before it is
+Then open `PLAN.md`, check the linked issues and each open PR's review-loop status, and
+continue from there. Every change must pass `/skill:pr-review-loop` before it is
 considered green.
