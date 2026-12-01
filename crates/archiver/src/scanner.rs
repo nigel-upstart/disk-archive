@@ -16,7 +16,8 @@ pub struct Finding<'a> {
     pub label: &'a str,
     /// One-based physical line on which the finding begins.
     pub line: u64,
-    /// Matched UTF8 value; valid only during the callback.
+    /// UTF-8 source spelling to remove, including mapped JSON/percent escapes.
+    /// Valid only during the callback; never a decoded value with guessed offsets.
     pub raw: &'a str,
 }
 

@@ -116,24 +116,39 @@ bytes. Normalization maps URL-safe characters to their standard-alphabet values.
 checked UTF16 conversion uses replacement separators for invalid units; it does
 not delete them. Base64-of-UTF16 and bounded combinations use the same probes.
 Every decoded candidate is searched by the **same native selector and original
-confirmation expressions**. A confirmed decoded secret returns static
-`UnsupportedEncoding`: G must retain the original and perform no upload. No
-incorrect raw-offset finding or partial decoded redaction is emitted. A secret
-found literally elsewhere does not exempt an encoded copy: literal redaction
-cannot remove base64/percent/UTF16 carriers. JSON/percent unescaping now carries
-bounded, value-free provenance for contiguous **unchanged** byte runs only. A
-confirmed decoded secret may proceed to normal raw redaction only if its exact
-source range is an actual nonoverlapping raw match's secret capture under the
-same native rule. Context delimiters may transform, but the sensitive bytes
-must be unchanged and selected at that same raw source span. The rule must have
-the native newline-restart certificate and cannot evaluate an assertion after
-consuming LF. Every raw full match examined must be interior to the original
-carrier (never justified by an artificial beginning/end). Synthesized
-wrapped-carrier seeds have no such provenance. Neither Base64 nor UTF16 inherits
-unchanged runs. Every decoded match is checked, including hidden duplicates of
-visible secrets. No transformed secret is emitted with guessed offsets. Issue
-#18 retains general encoded-span redaction work; genuinely transformed secrets
-and ambiguous source/context proofs still block.
+confirmation expressions**. A confirmed decoded secret either supplies an exact
+source spelling for redaction or returns static `UnsupportedEncoding`: G must
+retain the original and perform no upload on errors. A visible literal elsewhere
+never exempts a hidden encoded copy. Every decoded match is checked.
+
+JSON/percent unescaping carries bounded, value-free source intervals for literal
+runs and indivisible escape atoms. Projection composes across nested escapes only
+when all decoded bytes have contiguous, monotone source coverage. A capture must
+include whole nonlinear atoms: a byte-level capture inside a Unicode scalar or
+surrogate pair cannot widen to a larger source region. Gaps from metadata
+exhaustion cannot certify a secret. For transformed captures, the mapped source
+must be interior to the original carrier, at least six ASCII graphic bytes without literal double quotes, and
+the decoded capture must be valid UTF-8. These constraints let the existing
+bounded literal kernel replace the exact encoded spelling without exposing the
+decoded value or splitting physical records. The rule still needs the native
+newline-restart certificate and cannot evaluate assertions after consuming LF.
+
+Unchanged captures retain the stricter existing proof: their exact source range
+must be an actual nonoverlapping raw match's secret capture under the same rule.
+Every raw full match examined must be interior to the carrier. Changed context
+alone does not excuse a raw match that the streaming scanner would not select.
+Synthesized wrapped-carrier seeds, Base64 and UTF16 have no source provenance;
+confirmed secrets in them still block. Short spellings, carrier-edge captures,
+non-graphic source bytes, literal double quotes (which could cross JSON fields), partial atoms, ambiguous mappings and exhausted decode
+budgets remain conservative retention cases. There is no general decoded-offset
+redaction or completeness claim.
+
+The shared pipeline seam is unchanged for #38 (PEM bounds) and #41 (encryption):
+scanner callbacks borrow **source bytes to remove**, never decoded values;
+`byte_range()` addresses the original input and `line()` is its physical line.
+Partial callback output has no authority after any scan error. Whole rewritten
+output must pass a fresh native scan before source replacement, upload or unlink.
+This work neither changes PEM handling nor introduces encryption or key storage.
 
 Carrier, canonical encoded buffer and decoded-buffer sizes are at most 1 MiB
 each. These are allocation ceilings, **not guaranteed accepted input sizes**.
@@ -150,7 +165,7 @@ never truncates and certifies a prefix. A long run of single base64-alphabet wor
 can be an ambiguous wrapped carrier even if intended as plaintext; beyond 1 MiB it
 is retained with `Budget`. Ordinary multi-record prose does not accumulate lifetime
 work limits. This availability tradeoff avoids silently uploading recoverable
-wrapped secrets; offset-aware/provenance work remains #18.
+wrapped secrets; opaque-carrier source mapping remains unsupported.
 
 Each bounded carrier allows 1,048,576 decode attempts, 64 MiB of examined candidate
 bytes and eight decoding levels. Eight admits the benign five-stage

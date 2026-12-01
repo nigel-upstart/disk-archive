@@ -1,4 +1,4 @@
-//! Static fail-closed encoded-carrier controls, with no offset-redaction claim.
+//! Exact escaped-source redaction and conservative opaque/ambiguous-carrier controls.
 use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
@@ -439,7 +439,6 @@ fn raw_literal_presence_does_not_excuse_a_hidden_encoded_copy()
                 .map(|byte| char::from(*byte))
                 .collect::<String>()
         ),
-        format!(r#"{{"literal":"{secret}","hidden":"%64emo_abcd1234efgh5678"}}"#),
     ] {
         assert_eq!(
             scanner.scan(carrier.as_bytes(), |_| Ok(())),
@@ -665,5 +664,150 @@ fn multiline_utf16_uses_the_same_native_multiline_expression()
             );
         }
     }
+    Ok(())
+}
+
+#[test]
+fn mapped_escapes_redact_exact_source_spelling_and_preserve_records()
+-> Result<(), Box<dyn std::error::Error>> {
+    use disk_archive_core::redaction::{FindingRaw, Limits as RedactionLimits, PlanBuilder};
+    let secret = "demo_abcd1234efgh5678";
+    let marker = "[REDACTED-fixture.encoding]";
+    let mut spellings = vec![
+        String::from_utf8(escaped(secret, true)?)?,
+        String::from_utf8(escaped(secret, false)?)?,
+        r"\u0064emo_abcd1234efgh5678".to_owned(),
+        "%64emo_abcd1234efgh5678".to_owned(),
+    ];
+    // Both orders of mixed escapes and repeated JSON escapes compose offsets.
+    for json in [true, false] {
+        let first = escaped(secret, json)?;
+        spellings.push(String::from_utf8(escaped(
+            std::str::from_utf8(&first)?,
+            !json,
+        )?)?);
+    }
+    spellings.push(String::from_utf8(nested_escapes(secret, true, 3)?)?);
+    for chunk in [1, 2, 7, 31, 64 * 1024] {
+        let scanner = scanner(chunk)?;
+        for spelling in &spellings {
+            let input = format!(
+                "{{\"public\":\"before\"}}\n{{\"literal\":\"{secret}\",\"hidden\":\"{spelling}\",\"tail\":42}}\n{{\"public\":\"after\"}}\n"
+            );
+            let expected = format!(
+                "{{\"public\":\"before\"}}\n{{\"literal\":\"{marker}\",\"hidden\":\"{marker}\",\"tail\":42}}\n{{\"public\":\"after\"}}\n"
+            );
+            let mut builder =
+                PlanBuilder::new(RedactionLimits::default()).map_err(|_| "plan configuration")?;
+            let mut mapped = 0;
+            let summary = scanner.scan(input.as_bytes(), |finding| {
+                let range = finding.byte_range();
+                let source = input
+                    .as_bytes()
+                    .get(
+                        usize::try_from(range.start).map_err(|_| ScanError::Budget)?
+                            ..usize::try_from(range.end).map_err(|_| ScanError::Budget)?,
+                    )
+                    .ok_or(ScanError::Engine)?;
+                assert!(source.eq(finding.raw().as_bytes()));
+                assert_eq!(finding.line(), 2);
+                if finding.raw() == spelling {
+                    mapped += 1;
+                }
+                builder
+                    .push(&FindingRaw {
+                        label: finding.redaction_label(),
+                        raw: finding.raw(),
+                    })
+                    .map_err(|_| ScanError::Consumer)
+            })?;
+            assert!(mapped > 0);
+            assert!(summary.findings >= 2);
+            let mut output = zeroize::Zeroizing::new(Vec::new());
+            builder
+                .finish([])
+                .map_err(|_| "plan finish")?
+                .redact(input.as_bytes(), &mut *output)
+                .map_err(|_| "redact")?;
+            assert!(output.as_slice().eq(expected.as_bytes()));
+            assert_eq!(scanner.scan(output.as_slice(), |_| Ok(()))?.findings, 0);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn mapped_findings_enforce_consumer_and_count_budgets() -> Result<(), Box<dyn std::error::Error>> {
+    let input = br#"{"hidden":"%64emo_abcd1234efgh5678"}"#;
+    let scanner = scanner(1)?;
+    assert_eq!(
+        scanner.scan(input.as_slice(), |_| Err(ScanError::Consumer)),
+        Err(ScanError::Consumer)
+    );
+    let db = RulesDatabase::from_rules(vec![Rule::new(RuleSyntax::new(
+        "fixture.encoding",
+        "Synthetic count",
+        r"demo_[a-z0-9]{16}",
+    ))])?;
+    let scanner = Scanner::new(
+        db,
+        Limits {
+            findings: 1,
+            ..Limits::default()
+        },
+    )?;
+    let mut two = input.to_vec();
+    two.push(b'\n');
+    two.extend_from_slice(input);
+    assert_eq!(
+        scanner.scan(two.as_slice(), |_| Ok(())),
+        Err(ScanError::Budget)
+    );
+    Ok(())
+}
+
+#[test]
+fn partial_unicode_atoms_short_spellings_and_missing_provenance_block()
+-> Result<(), Box<dyn std::error::Error>> {
+    for (pattern, input) in [
+        (r"\x9f", r"! \ud83d\ude00 !"),
+        (r"x", "! %78 !"),
+        (r"demo_[a-z0-9]{16}", r"! \u0064emo_abcd1234efgh5678 !"),
+    ] {
+        let db = RulesDatabase::from_rules(vec![Rule::new(RuleSyntax::new(
+            "fixture.ambiguous",
+            "Synthetic ambiguous mapping",
+            pattern,
+        ))])?;
+        let scanner = Scanner::new(db, Limits::default())?;
+        // The last case exhausts the bounded map before the hidden secret.
+        let input = if pattern.starts_with("demo_") {
+            format!("{}{input}", "x%20".repeat(4097))
+        } else {
+            input.to_owned()
+        };
+        assert_eq!(
+            scanner.scan(input.as_bytes(), |_| Ok(())),
+            Err(ScanError::UnsupportedEncoding)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn encoded_matches_cannot_remove_json_field_delimiters() -> Result<(), Box<dyn std::error::Error>> {
+    // The decoded full secret would span two distinct JSON fields. Do not let
+    // a source-spelling needle remove the intervening syntax.
+    let db = RulesDatabase::from_rules(vec![Rule::new(RuleSyntax::new(
+        "fixture.structure",
+        "Synthetic cross-field capture",
+        r"demo_[^\n]{0,64}5678",
+    ))])?;
+    let scanner = Scanner::new(db, Limits::default())?;
+    let input = br#"{"a":"\u0064emo_abcd","b":"efgh5678"}"#;
+    assert_eq!(
+        scanner.scan(input.as_slice(), |_| Ok(())),
+        Err(ScanError::UnsupportedEncoding)
+    );
     Ok(())
 }
