@@ -160,7 +160,8 @@ fn fixture(corpus: &Path) -> Result<Fixture> {
         digest.update(hash(&input.original));
     }
     check(hex(&digest.finalize()) == spec.sha256)?;
-    // Deliberately encoded secret: native preflight must block/retain, never upload it.
+    // A carrier-edge escape has no admitted source-span proof. It must stay
+    // blocked/retained even though interior JSON escapes can now be redacted.
     let token = inputs
         .first()
         .and_then(|i| i.original.get(i.offset..i.offset + i.length))
@@ -171,7 +172,7 @@ fn fixture(corpus: &Path) -> Result<Fixture> {
     }
     inputs.push(Input {
         name: BLOCKED.into(),
-        original: Zeroizing::new(format!("{{\"token\":\"{}\"}}\n", encoded.as_str()).into_bytes()),
+        original: Zeroizing::new(format!("{}\n", encoded.as_str()).into_bytes()),
         offset: 0,
         length: 0,
     });
