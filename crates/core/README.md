@@ -65,14 +65,19 @@ are ambiguous string boundaries. Nested/orphan/mismatched/unterminated markers,
 non-key-shaped multiline bodies and explicit drops overlapping PEM spans fail
 with value-free `PemBoundary`; over-limit payloads fail with `Budget`. JSONL
 strings containing escaped multiline keys retain their surrounding record bytes.
-The final guard is an intentional security improvement over legacy marker-collision behavior. The
-count reports replacements, plus separate final-guard dropped-line telemetry.
-Binary input, CRLF and absence of a final newline are supported.
+For valid JSON records, env assignments are matched inside decoded strings and only the
+mapped value bytes are replaced. Escaped quotes, encoded whitespace and Unicode escapes do
+not expose JSON delimiters or unrelated text to the plain-text regex. The rest of the record
+keeps its original byte spelling. Ambiguous quoted values and assignments in member names
+fail closed with `JsonBoundary`, as does any rewrite that would invalidate or drop a valid
+record. Other lines retain legacy byte semantics. The replacement count and final-guard
+line-drop count are reported separately. Binary input, CRLF and an unterminated final line
+are supported.
 
 An error invalidates **all** partial output. Never upload/replace from that sink.
-Success is not verification: rescan the complete output, drop offending lines on
-one fallback pass, then rescan again; still-detected, partial or failed scans are
-blocked. Whole-output scanning is essential for cross-line needles and detector
+Success is not verification: rescan the complete output, then try one line-drop fallback
+and rescan again. If an offending line is a valid JSON record, that fallback blocks the
+file instead of removing the record. Still-detected, partial or failed scans are blocked. Whole-output scanning is essential for cross-line needles and detector
 completeness. Core grants no upload/delete token. G owns stable source snapshots,
 timestamp restoration and atomic replacement, and selects metadata-only dry-run
 before constructing writable resources. Config loading alone is not an end-to-end

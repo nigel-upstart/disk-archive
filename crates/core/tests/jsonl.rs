@@ -1,0 +1,123 @@
+//! Synthetic regressions for escape-aware, byte-preserving JSONL redaction.
+
+use disk_archive_core::redaction::{FindingRaw, Limits, PlanBuilder, RedactError};
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+#[test]
+fn env_redaction_preserves_raw_json_outside_values() -> TestResult {
+    let plan = PlanBuilder::new(Limits::default())
+        .and_then(|b| b.finish([]))
+        .map_err(|_| "plan")?;
+    for (before, after, replacements) in [
+        (
+            r#"{"message":"example: API_KEY=\"dummy-value\" is a placeholder", "keep":"unchanged"}"#,
+            r#"{"message":"example: API_KEY=[REDACTED] is a placeholder", "keep":"unchanged"}"#,
+            1,
+        ),
+        (
+            r#"["APP_TOKEN=demo\nretain\tAPP_SECRET='fake value'\rkeep",{"other":"AUTH=example"}]"#,
+            r#"["APP_TOKEN=[REDACTED]\nretain\tAPP_SECRET=[REDACTED]\rkeep",{"other":"AUTH=[REDACTED]"}]"#,
+            3,
+        ),
+        (
+            r#"{"text":"\ud83d\ude00 APP_\u0054OKEN\u003D\u0022demo\\\"value\"\u0020keep '\u00e9' \/"}"#,
+            r#"{"text":"\ud83d\ude00 APP_\u0054OKEN\u003D[REDACTED]\u0020keep '\u00e9' \/"}"#,
+            1,
+        ),
+        (
+            r#"{"message":"\"APP_TOKEN=value\" stays quoted, APP_SECRET= and AUTH=", "other":"intact"}"#,
+            r#"{"message":"\"APP_TOKEN=[REDACTED]\" stays quoted, APP_SECRET= and AUTH=", "other":"intact"}"#,
+            1,
+        ),
+    ] {
+        for newline in ["", "\n", "\r\n"] {
+            let input = format!("{{\"before\":true}}\n{before}{newline}");
+            let mut out = Vec::new();
+            let report = plan
+                .redact(input.as_bytes(), &mut out)
+                .map_err(|_| "redact")?;
+            assert_eq!(
+                out,
+                format!("{{\"before\":true}}\n{after}{newline}").as_bytes()
+            );
+            assert_eq!(report.replacements, replacements);
+            for line in out
+                .split(|&byte| byte == b'\n')
+                .filter(|line| !line.is_empty())
+            {
+                let _: serde_json::Value = serde_json::from_slice(line)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn ambiguous_env_boundary_or_member_name_fails_closed() -> TestResult {
+    let plan = PlanBuilder::new(Limits::default())
+        .and_then(|b| b.finish([]))
+        .map_err(|_| "plan")?;
+    let overlong = format!(r#"{{"log":"API_TOKEN=\"{}\" tail"}}"#, "x".repeat(4097));
+    for input in [
+        r#"{"log":"API_TOKEN=\"no closing quote", "keep":true}"#,
+        r#"{"log":"API_TOKEN=\"first\nsecond\" tail"}"#,
+        r#"{"API_TOKEN=example":1,"API_TOKEN=[REDACTED]":2}"#,
+        &overlong,
+    ] {
+        let mut out = Vec::new();
+        assert_eq!(
+            plan.redact(input.as_bytes(), &mut out),
+            Err(RedactError::JsonBoundary)
+        );
+        assert_eq!(out, [] as [u8; 0]);
+    }
+    Ok(())
+}
+
+#[test]
+fn json_guard_blocks_invalid_literal_and_whole_line_rewrites() -> TestResult {
+    for (input, raw, drops) in [
+        (r#"{"keep":true,"id":123456}"#, Some("123456"), vec![]),
+        (r#"{"keep":"\ud83d\ude00"}"#, Some(r"\ude00"), vec![]),
+        (r#"{"keep":true}"#, None, vec![1]),
+        (r#"{"keep":"API_TOKEN=dummy"}"#, Some("REDACTED"), vec![]),
+    ] {
+        let mut builder = PlanBuilder::new(Limits::default()).map_err(|_| "limits")?;
+        if let Some(raw) = raw {
+            builder
+                .push(&FindingRaw {
+                    label: "synthetic",
+                    raw,
+                })
+                .map_err(|_| "finding")?;
+        }
+        let plan = builder.finish(drops).map_err(|_| "plan")?;
+        let mut out = Vec::new();
+        assert_eq!(
+            plan.redact(input.as_bytes(), &mut out),
+            Err(RedactError::JsonBoundary)
+        );
+        assert_eq!(out, [] as [u8; 0]);
+    }
+    Ok(())
+}
+
+#[test]
+fn json_env_marker_growth_is_bounded() -> TestResult {
+    let input = br#"{"log":"AUTH=a"}"#;
+    let limits = Limits {
+        max_output_line_bytes: input.len(),
+        ..Limits::default()
+    };
+    let plan = PlanBuilder::new(limits)
+        .and_then(|b| b.finish([]))
+        .map_err(|_| "plan")?;
+    let mut out = Vec::new();
+    assert_eq!(
+        plan.redact(input.as_slice(), &mut out),
+        Err(RedactError::Budget)
+    );
+    assert_eq!(out, [] as [u8; 0]);
+    Ok(())
+}

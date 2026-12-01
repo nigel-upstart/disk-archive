@@ -1,0 +1,240 @@
+//! Recognize valid JSON records without rebuilding them. Decode strings only for
+//! env matching; copy untouched source bytes around each mapped value span.
+
+use std::sync::LazyLock;
+
+use regex::bytes::Regex;
+use serde::de::IgnoredAny;
+use zeroize::Zeroizing;
+
+use super::{ENV_NAME, ENV_REPLACEMENT, RedactError, append};
+
+static ASSIGNMENT: LazyLock<Result<Regex, RedactError>> =
+    LazyLock::new(|| Regex::new(ENV_NAME).map_err(|_| RedactError::Invalid));
+
+pub(super) fn is_record(line: &[u8]) -> bool {
+    let Ok(line) = std::str::from_utf8(line) else {
+        return false;
+    };
+    if serde_json::from_str::<IgnoredAny>(line).is_err() {
+        return false;
+    }
+    // IgnoredAny validates the grammar without retaining decoded strings, but
+    // skips surrogate pairing. Also check that every escape is a complete atom.
+    if line.as_bytes().contains(&b'\\') {
+        return strings(line.as_bytes(), |_, _, _| Ok(())).is_ok();
+    }
+    true
+}
+
+pub(super) fn redact_env(line: &[u8], limit: usize) -> Result<(Vec<u8>, u64), RedactError> {
+    let mut out = Zeroizing::new(Vec::new());
+    let mut copied = 0;
+    let mut count = 0_u64;
+    if may_contain_assignment(line) {
+        let assignment = ASSIGNMENT.as_ref().map_err(|err| *err)?;
+        strings(line, |start, raw, is_key| {
+            if !may_contain_assignment(raw) {
+                return Ok(());
+            }
+            let escaped = raw.contains(&b'\\');
+            let decoded = if escaped {
+                decode(raw)?
+            } else {
+                Zeroizing::new(Vec::new())
+            };
+            let text = if escaped { decoded.as_slice() } else { raw };
+            let mut source = SourceCursor {
+                raw,
+                consumed: 0,
+                decoded: 0,
+            };
+            let mut next = 0;
+            while let Some(name) = assignment.find_at(text, next) {
+                let value = text.get(name.end()..).ok_or(RedactError::JsonBoundary)?;
+                let len = value_len(value)?;
+                next = name.end() + len;
+                if len == 0 {
+                    continue;
+                }
+                // Redacting a member name could collide with another key and hide
+                // unrelated data from consumers even if the JSON still parses.
+                if is_key {
+                    return Err(RedactError::JsonBoundary);
+                }
+                let (from, to) = if escaped {
+                    (source.advance_to(name.end())?, source.advance_to(next)?)
+                } else {
+                    (name.end(), next)
+                };
+                append(
+                    &mut out,
+                    line.get(copied..start + from)
+                        .ok_or(RedactError::JsonBoundary)?,
+                    limit,
+                )?;
+                append(&mut out, ENV_REPLACEMENT, limit)?;
+                copied = start + to;
+                count = count.checked_add(1).ok_or(RedactError::Budget)?;
+            }
+            Ok(())
+        })?;
+    }
+    append(
+        &mut out,
+        line.get(copied..).ok_or(RedactError::JsonBoundary)?,
+        limit,
+    )?;
+    Ok((std::mem::take(&mut *out), count))
+}
+
+fn may_contain_assignment(bytes: &[u8]) -> bool {
+    bytes.contains(&b'=') || bytes.windows(2).any(|w| w == b"\\u")
+}
+
+fn value_len(value: &[u8]) -> Result<usize, RedactError> {
+    let Some((&first, rest)) = value.split_first() else {
+        return Ok(0);
+    };
+    if !matches!(first, b'\'' | b'"') {
+        return Ok(value
+            .iter()
+            .take_while(|&&b| !b" \t\r\n\x0b\x0c\"'".contains(&b))
+            .count());
+    }
+    let mut escaped = false;
+    for (i, &byte) in rest.iter().take(4097).enumerate() {
+        if matches!(byte, b'\n' | b'\r') {
+            break;
+        }
+        if !escaped && byte == first {
+            return Ok(i + 2);
+        }
+        escaped = !escaped && first == b'"' && byte == b'\\';
+    }
+    // Unlike the plain-text legacy path, a visibly quoted but ambiguous or
+    // overlong assignment in JSON blocks rather than redacting part of a value.
+    Err(RedactError::JsonBoundary)
+}
+
+/// Visit string interiors in source order. Only call after JSON grammar checking.
+fn strings(
+    line: &[u8],
+    mut visit: impl FnMut(usize, &[u8], bool) -> Result<(), RedactError>,
+) -> Result<(), RedactError> {
+    let mut offset = 0;
+    while let Some(quote) = line
+        .get(offset..)
+        .and_then(|tail| tail.iter().position(|&b| b == b'"'))
+    {
+        let start = offset + quote + 1;
+        let mut end = start;
+        loop {
+            let tail = line.get(end..).ok_or(RedactError::JsonBoundary)?;
+            match tail.first() {
+                Some(b'"') => break,
+                Some(b'\\') => end += escape(tail)?.0,
+                Some(_) => end += 1,
+                None => return Err(RedactError::JsonBoundary),
+            }
+        }
+        offset = end + 1;
+        let suffix = line.get(offset..).ok_or(RedactError::JsonBoundary)?;
+        let is_key = suffix.iter().find(|&&b| !b.is_ascii_whitespace()) == Some(&b':');
+        visit(
+            start,
+            line.get(start..end).ok_or(RedactError::JsonBoundary)?,
+            is_key,
+        )?;
+    }
+    Ok(())
+}
+
+fn decode(mut raw: &[u8]) -> Result<Zeroizing<Vec<u8>>, RedactError> {
+    let mut decoded = Zeroizing::new(Vec::with_capacity(raw.len()));
+    while let Some((&first, rest)) = raw.split_first() {
+        if first == b'\\' {
+            let (len, ch) = escape(raw)?;
+            // Volatile wiping is delegated to Zeroizing for both buffers.
+            let mut utf8 = Zeroizing::new([0; 4]);
+            decoded.extend_from_slice(ch.encode_utf8(&mut utf8[..]).as_bytes());
+            raw = raw.get(len..).ok_or(RedactError::JsonBoundary)?;
+        } else {
+            decoded.push(first);
+            raw = rest;
+        }
+    }
+    Ok(decoded)
+}
+
+/// Map monotonically increasing decoded byte offsets back to complete source
+/// atoms. A second linear walk avoids a per-byte offset table for long lines.
+struct SourceCursor<'a> {
+    raw: &'a [u8],
+    consumed: usize,
+    decoded: usize,
+}
+
+impl SourceCursor<'_> {
+    fn advance_to(&mut self, target: usize) -> Result<usize, RedactError> {
+        while self.decoded < target {
+            let rest = self
+                .raw
+                .get(self.consumed..)
+                .ok_or(RedactError::JsonBoundary)?;
+            let (raw, decoded) = match rest.first() {
+                Some(b'\\') => {
+                    let (len, ch) = escape(rest)?;
+                    (len, ch.len_utf8())
+                }
+                Some(_) => (1, 1),
+                None => return Err(RedactError::JsonBoundary),
+            };
+            self.consumed += raw;
+            self.decoded += decoded;
+        }
+        if self.decoded != target {
+            return Err(RedactError::JsonBoundary);
+        }
+        Ok(self.consumed)
+    }
+}
+
+fn escape(raw: &[u8]) -> Result<(usize, char), RedactError> {
+    let ch = match raw.get(1) {
+        Some(b'"') => '"',
+        Some(b'\\') => '\\',
+        Some(b'/') => '/',
+        Some(b'b') => '\u{8}',
+        Some(b'f') => '\u{c}',
+        Some(b'n') => '\n',
+        Some(b'r') => '\r',
+        Some(b't') => '\t',
+        Some(b'u') => {
+            let first = hex_quad(raw)?;
+            if (0xd800..=0xdbff).contains(&first) {
+                let second = hex_quad(raw.get(6..).ok_or(RedactError::JsonBoundary)?)?;
+                if !(0xdc00..=0xdfff).contains(&second) {
+                    return Err(RedactError::JsonBoundary);
+                }
+                let scalar = 0x10000 + ((first - 0xd800) << 10) + (second - 0xdc00);
+                return Ok((12, char::from_u32(scalar).ok_or(RedactError::JsonBoundary)?));
+            }
+            return Ok((6, char::from_u32(first).ok_or(RedactError::JsonBoundary)?));
+        }
+        _ => return Err(RedactError::JsonBoundary),
+    };
+    Ok((2, ch))
+}
+
+fn hex_quad(raw: &[u8]) -> Result<u32, RedactError> {
+    let Some([b'\\', b'u', digits @ ..]) = raw.get(..6) else {
+        return Err(RedactError::JsonBoundary);
+    };
+    digits.iter().try_fold(0, |acc, byte| {
+        let digit = char::from(*byte)
+            .to_digit(16)
+            .ok_or(RedactError::JsonBoundary)?;
+        Ok((acc << 4) | digit)
+    })
+}
