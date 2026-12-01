@@ -28,7 +28,7 @@ redacting.
 | Bucket reader who obtains the key | Learns nothing | Recovers **every** sealed secret in every object sealed under that key |
 | Attacker who modifies a marker or moves it to another context | Not applicable | Recovery fails (authenticated). Reordering or duplicating valid markers **within the same context** is not detected, because markers are not bound to position. Deleting a whole marker, or corrupting its prefix so it is no longer recognized, is also not detected; recovery then keeps those bytes as ordinary text. |
 | Operator loses the key without a backup | Not applicable | Equivalent to redaction: the spans are unrecoverable |
-| Key file is discovered by the archiver itself | Not applicable | Refused: key paths inside roots or the work directory are rejected |
+| Key file is discovered by the archiver itself | Not applicable | Prevented only if the integration calls `ensure_outside_roots` (requirement 7 below); `load` and `write_new` do not know the roots |
 | Undetected secret (scanner miss) | Uploaded | Uploaded. Sealing does not improve detection. |
 
 Sealing protects availability of over-redacted content. It does **not** reduce exposure
@@ -103,6 +103,10 @@ These are constraints on the follow-up integration. This ADR does not implement 
    another object (decision D5).
 6. Never log plaintext, markers, key bytes or key paths. SQLite stores only counts and
    key ids.
+7. Call `ensure_outside_roots` with every configured root and the work directory
+   before `write_new` and at every startup before `load`. Treat `KeyInsideRoot` or
+   `KeyFile` as a configuration error and block, so discovery can never archive or
+   delete the key.
 
 Evidence gathered now: `crates/sealing/tests/scanner.rs` runs the production built-in
 catalog over 576 synthetic markers, including markers directly after `password=`,
