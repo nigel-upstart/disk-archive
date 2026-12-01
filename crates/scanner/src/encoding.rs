@@ -6,6 +6,8 @@ use base64::{
 };
 use kingfisher_vectorscan::BlockScanner;
 use regex_syntax::hir::{Class, Hir, HirKind};
+use std::{cell::OnceCell, rc::Rc};
+
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::{Finding, ScanError, Scanner};
@@ -73,6 +75,49 @@ pub(super) struct Provenance<'a> {
     pub(super) base: u64,
     pub(super) line: u64,
     runs: Vec<Run>,
+    // Root-carrier escape-atom boundaries, shared by every nested projection.
+    boundaries: Rc<OnceCell<Vec<u8>>>,
+}
+
+const JSON_BOUNDARY: u8 = 1;
+const PERCENT_BOUNDARY: u8 = 2;
+
+/// Mark positions that begin an escape atom (or end the carrier) under the
+/// JSON grammar (backslash runs paired left to right) and, separately, under
+/// the percent grammar. Interior bytes of `\uXXXX`, `\X` and `%XX` are unset.
+fn atom_boundaries(source: &[u8]) -> Vec<u8> {
+    let mut marks = vec![0; source.len() + 1];
+    let mut at = 0;
+    while let Some(&byte) = source.get(at) {
+        if let Some(mark) = marks.get_mut(at) {
+            *mark |= JSON_BOUNDARY;
+        }
+        at += if byte != b'\\' {
+            1
+        } else if unicode_unit(source, at).is_some() {
+            match unicode_scalar(source, at) {
+                Ok(Some((_, used))) => used,
+                _ => 6,
+            }
+        } else {
+            2.min(source.len() - at)
+        };
+    }
+    at = 0;
+    while let Some(&byte) = source.get(at) {
+        if let Some(mark) = marks.get_mut(at) {
+            *mark |= PERCENT_BOUNDARY;
+        }
+        let atom = byte == b'%'
+            && source
+                .get(at + 1..at + 3)
+                .is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit));
+        at += if atom { 3 } else { 1 };
+    }
+    if let Some(mark) = marks.last_mut() {
+        *mark |= JSON_BOUNDARY | PERCENT_BOUNDARY;
+    }
+    marks
 }
 
 impl<'a> Provenance<'a> {
@@ -85,7 +130,46 @@ impl<'a> Provenance<'a> {
                 decoded: 0..source.len(),
                 source: 0..source.len(),
             }],
+            boundaries: Rc::new(OnceCell::new()),
         }
+    }
+
+    /// Value-based redaction rewrites every occurrence of a spelling and of its
+    /// JSON-escaped needle form (for ASCII-graphic, quote-free spellings that
+    /// only doubles backslashes). Accept only if every such occurrence in this
+    /// carrier starts and ends on an escape-atom boundary under both grammars,
+    /// so no replacement can split `\\`, `\uXXXX` or `%XX` into invalid text.
+    pub(super) fn aligned_occurrences(
+        &self,
+        spelling: &[u8],
+        budget: &mut Budget,
+    ) -> Result<bool, ScanError> {
+        budget.charge_work(self.source.len().saturating_mul(2))?;
+        let marks = self.boundaries.get_or_init(|| atom_boundaries(self.source));
+        let aligned = |at: usize| {
+            marks
+                .get(at)
+                .is_some_and(|mark| *mark == JSON_BOUNDARY | PERCENT_BOUNDARY)
+        };
+        let mut doubled = Zeroizing::new(Vec::with_capacity(spelling.len() * 2));
+        for &byte in spelling {
+            doubled.push(byte);
+            if byte == b'\\' {
+                doubled.push(byte);
+            }
+        }
+        for form in [spelling, doubled.as_slice()] {
+            let finder = memchr::memmem::Finder::new(form);
+            let mut at = 0;
+            while let Some(found) = self.source.get(at..).and_then(|rest| finder.find(rest)) {
+                let start = at + found;
+                if !aligned(start) || !aligned(start + form.len()) {
+                    return Ok(false);
+                }
+                at = start + 1;
+            }
+        }
+        Ok(true)
     }
 
     pub(super) fn original(&self, range: std::ops::Range<usize>) -> Option<std::ops::Range<usize>> {
@@ -188,6 +272,7 @@ impl<'a> Provenance<'a> {
             base: self.base,
             line: self.line,
             runs,
+            boundaries: Rc::clone(&self.boundaries),
         }
     }
 }
@@ -344,7 +429,7 @@ impl<'a> Preflight<'a> {
 }
 
 #[derive(Default)]
-struct Budget {
+pub(super) struct Budget {
     bytes: usize,
     candidates: usize,
 }
@@ -358,7 +443,7 @@ impl Budget {
         Ok(())
     }
 
-    fn charge_work(&mut self, bytes: usize) -> Result<(), ScanError> {
+    pub(super) fn charge_work(&mut self, bytes: usize) -> Result<(), ScanError> {
         self.bytes = self.bytes.checked_add(bytes).ok_or(ScanError::Budget)?;
         self.candidates += 1;
         if self.bytes > DECODE_BYTES || self.candidates > CANDIDATES {
@@ -552,7 +637,7 @@ fn check(
         // behind tiny decoded candidates or exempt it from the carrier budget.
         budget.charge_work(origin.source.len())?;
     }
-    if scanner.confirm_decoded(native, decoded, provenance, consume)? {
+    if scanner.confirm_decoded(native, decoded, provenance, budget, consume)? {
         return Err(ScanError::UnsupportedEncoding);
     }
     inspect(

@@ -811,3 +811,122 @@ fn encoded_matches_cannot_remove_json_field_delimiters() -> Result<(), Box<dyn s
     );
     Ok(())
 }
+
+/// Scan and redact like the archiver: `None` means blocked (original retained).
+fn redact_or_block(
+    scanner: &Scanner,
+    input: &[u8],
+) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, Box<dyn std::error::Error>> {
+    use disk_archive_core::redaction::{FindingRaw, Limits as RedactionLimits, PlanBuilder};
+    let mut builder = PlanBuilder::new(RedactionLimits::default()).map_err(|_| "plan")?;
+    let outcome = scanner.scan(input, |finding| {
+        builder
+            .push(&FindingRaw {
+                label: finding.redaction_label(),
+                raw: finding.raw(),
+            })
+            .map_err(|_| ScanError::Consumer)
+    });
+    match outcome {
+        Err(ScanError::UnsupportedEncoding) => return Ok(None),
+        Err(error) => return Err(format!("unexpected scan error: {error:?}").into()),
+        Ok(_) => {}
+    }
+    let mut output = zeroize::Zeroizing::new(Vec::new());
+    builder
+        .finish([])
+        .map_err(|_| "plan finish")?
+        .redact(input, &mut *output)
+        .map_err(|_| "redact")?;
+    Ok(Some(output))
+}
+
+/// Every backslash must begin a complete JSON escape atom.
+fn json_escapes_intact(bytes: &[u8]) -> bool {
+    let mut at = 0;
+    while let Some(&byte) = bytes.get(at) {
+        if byte != b'\\' {
+            at += 1;
+            continue;
+        }
+        match bytes.get(at + 1) {
+            Some(b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') => at += 2,
+            Some(b'u')
+                if bytes
+                    .get(at + 2..at + 6)
+                    .is_some_and(|hex| hex.iter().all(u8::is_ascii_hexdigit)) =>
+            {
+                at += 6;
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+#[test]
+fn mapped_spellings_never_bisect_source_escape_atoms() -> Result<(), Box<dyn std::error::Error>> {
+    for chunk in [1, 7, 64 * 1024] {
+        let scanner = scanner(chunk)?;
+        for input in [
+            // Percent-only mapping would start at the final hex digit of `\u006d`.
+            r#"{"value":"\u006demo_abcd1234efgh%35%36%37%38"}"#,
+            // The doubled-backslash needle variant would start inside `\\`.
+            r#"{"hidden":"\\\u0064emo_abcd1234efgh5678","tail":42}"#,
+            // JSON-only mapping would start at the final hex digit of `%3d`.
+            r#"{"value":"%3d\u0065mo_abcd1234efgh5678"}"#,
+        ] {
+            assert!(
+                redact_or_block(&scanner, input.as_bytes())?.is_none(),
+                "chunk {chunk}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn mapped_spellings_never_end_inside_a_json_escape() -> Result<(), Box<dyn std::error::Error>> {
+    let db = RulesDatabase::from_rules(vec![Rule::new(RuleSyntax::new(
+        "fixture.boundary",
+        "Synthetic trailing backslash",
+        r"demo_[a-z0-9]{8}\\",
+    ))])?;
+    let scanner = Scanner::new(db, Limits::default())?;
+    let input = br#"{"value":"%64emo_abcd1234\u0041"}"#;
+    assert!(redact_or_block(&scanner, input)?.is_none());
+    Ok(())
+}
+
+#[test]
+fn escape_spellings_keep_other_records_valid_or_block() -> Result<(), Box<dyn std::error::Error>> {
+    let aligned = r#"{"hidden":"\u0064emo_abcd1234efgh5678"}"#;
+    let percent = r#"{"hidden":"demo_abcd1234efgh%35%36%37%38"}"#;
+    let cases = [
+        (aligned, r#"{"other":"\\\u0064emo_abcd1234efgh5678"}"#),
+        (aligned, r#"{"other":"\\u0064emo_abcd1234efgh5678"}"#),
+        (aligned, r#"{"other":"\\\\u0064emo_abcd1234efgh5678"}"#),
+        (aligned, r#"{"other":"\\\\\u0064emo_abcd1234efgh5678"}"#),
+        (percent, r#"{"other":"\u006demo_abcd1234efgh%35%36%37%38"}"#),
+    ];
+    for chunk in [1, 64 * 1024] {
+        let scanner = scanner(chunk)?;
+        for (first, second) in cases {
+            for input in [
+                format!("{first}\n{second}\n"),
+                format!("{second}\n{first}\n"),
+            ] {
+                if let Some(output) = redact_or_block(&scanner, input.as_bytes())? {
+                    assert!(json_escapes_intact(&output), "{input}");
+                    assert!(
+                        !output
+                            .windows(b"demo_abcd1234efgh5678".len())
+                            .any(|window| window == b"demo_abcd1234efgh5678")
+                    );
+                    assert_eq!(scanner.scan(output.as_slice(), |_| Ok(()))?.findings, 0);
+                }
+            }
+        }
+    }
+    Ok(())
+}

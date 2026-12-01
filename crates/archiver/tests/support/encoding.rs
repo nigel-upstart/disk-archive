@@ -199,6 +199,13 @@ async fn escaped_spans_preserve_records_and_unmapped_inputs_retain_originals()
         format!("{}{{\"hidden\":\"{unicode}\"}}\n", "x%20".repeat(4097)).into_bytes(),
         // Carrier budget exhaustion remains a file-level failure.
         vec![b'A'; 1_048_577],
+        // A doubled-backslash needle variant would start inside the preceding
+        // JSON escape and leave an invalid escape behind; block instead.
+        format!(
+            r#"{{"hidden":"\\\u0067{}","tail":42}}"#,
+            secret.get(1..).ok_or("synthetic secret")?
+        )
+        .into_bytes(),
     ];
     tokio::fs::write(fixture.root.join("safe.jsonl"), safe).await?;
     for (index, input) in blocked.iter().enumerate() {

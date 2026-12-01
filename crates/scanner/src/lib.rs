@@ -446,6 +446,7 @@ impl Scanner {
         native: &mut BlockScanner<'_>,
         bytes: &[u8],
         provenance: Option<&encoding::Provenance<'_>>,
+        budget: &mut encoding::Budget,
         consume: &mut dyn FnMut(Finding<'_>) -> Result<(), ScanError>,
     ) -> Result<bool, ScanError> {
         let selected = self.selected_rules(native, bytes)?;
@@ -482,6 +483,7 @@ impl Scanner {
                         || !raw.iter().all(u8::is_ascii_graphic)
                         || raw.contains(&b'"')
                         || std::str::from_utf8(secret.as_bytes()).is_err()
+                        || !origin.aligned_occurrences(raw, budget)?
                     {
                         return Ok(true);
                     }

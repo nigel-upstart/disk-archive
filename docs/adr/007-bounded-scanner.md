@@ -133,13 +133,22 @@ bounded literal kernel replace the exact encoded spelling without exposing the
 decoded value or splitting physical records. The rule still needs the native
 newline-restart certificate and cannot evaluate assertions after consuming LF.
 
+Literal redaction rewrites every occurrence of a spelling and of its JSON-escaped
+needle form (for these spellings, the same bytes with backslashes doubled). Each
+such occurrence in the carrier must therefore start and end on an escape-atom
+boundary of the original carrier under both grammars: JSON, with backslash runs
+paired left to right, and percent. Endpoints inside `\uXXXX`, `\X` or `%XX`,
+including atoms the decoding branch left untouched, block instead of producing
+an invalid escape that a secret-only verification scan would accept. The check
+is charged to the carrier decode budget.
+
 Unchanged captures retain the stricter existing proof: their exact source range
 must be an actual nonoverlapping raw match's secret capture under the same rule.
 Every raw full match examined must be interior to the carrier. Changed context
 alone does not excuse a raw match that the streaming scanner would not select.
 Synthesized wrapped-carrier seeds, Base64 and UTF16 have no source provenance;
 confirmed secrets in them still block. Short spellings, carrier-edge captures,
-non-graphic source bytes, literal double quotes (which could cross JSON fields), partial atoms, ambiguous mappings and exhausted decode
+non-graphic source bytes, literal double quotes (which could cross JSON fields), partial atoms, atom-splitting occurrences, ambiguous mappings and exhausted decode
 budgets remain conservative retention cases. There is no general decoded-offset
 redaction or completeness claim.
 
