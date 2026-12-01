@@ -148,6 +148,16 @@ fn key_inside_archive_root_or_work_dir_is_refused() -> TestResult {
     std::fs::write(sibling.join("keyring"), b"")?;
     ensure_outside_roots(&sibling.join("keyring"), &[&root, &work])?;
     ensure_outside_roots(&keys.join("keyring"), &[&root, &work])?;
+    // Planned key paths that do not exist yet are checked through their parent.
+    assert_eq!(
+        ensure_outside_roots(&inside.join("planned"), &[&root]).err(),
+        Some(SealError::KeyInsideRoot)
+    );
+    ensure_outside_roots(&keys.join("planned"), &[&root, &work])?;
+    assert_eq!(
+        ensure_outside_roots(&dir.path().join("absent/planned"), &[&root]).err(),
+        Some(SealError::KeyFile)
+    );
     // Unresolvable roots fail closed.
     assert_eq!(
         ensure_outside_roots(&keys.join("keyring"), &[&dir.path().join("absent")]).err(),

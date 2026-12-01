@@ -488,12 +488,20 @@ impl Keyring {
         )
         .map_err(|_| SealError::KeyFile)?;
         let mut file = File::from(fd);
-        check_private(&file, false)?;
-        file.write_all(self.to_key_file().as_bytes())
-            .map_err(|_| SealError::KeyFile)?;
-        file.sync_all().map_err(|_| SealError::KeyFile)?;
-        // Persist the directory entry too; the key may be the only copy.
-        dir.sync_all().map_err(|_| SealError::KeyFile)
+        let written = check_private(&file, false).and_then(|()| {
+            file.write_all(self.to_key_file().as_bytes())
+                .map_err(|_| SealError::KeyFile)?;
+            file.sync_all().map_err(|_| SealError::KeyFile)?;
+            // Persist the directory entry too; the key may be the only copy.
+            dir.sync_all().map_err(|_| SealError::KeyFile)
+        });
+        if written.is_err() {
+            // EXCL guarantees this call created the entry: remove the partial file so
+            // a retry is possible. The original error is what the caller needs.
+            drop(file);
+            let _ = rustix::fs::unlinkat(&dir, name, rustix::fs::AtFlags::empty());
+        }
+        written
     }
 }
 
@@ -504,7 +512,22 @@ impl Keyring {
 /// # Errors
 /// [`SealError::KeyInsideRoot`] or [`SealError::KeyFile`].
 pub fn ensure_outside_roots(key_path: &Path, roots: &[&Path]) -> Result<(), SealError> {
-    let key = std::fs::canonicalize(key_path).map_err(|_| SealError::KeyFile)?;
+    // A planned (not yet created) key path resolves through its parent, so callers
+    // can check before `write_new`. Existing paths, including symlinks, resolve fully.
+    let key = match std::fs::canonicalize(key_path) {
+        Ok(key) => key,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let name = key_path.file_name().ok_or(SealError::KeyFile)?;
+            let parent = match key_path.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p,
+                _ => Path::new("."),
+            };
+            std::fs::canonicalize(parent)
+                .map_err(|_| SealError::KeyFile)?
+                .join(name)
+        }
+        Err(_) => return Err(SealError::KeyFile),
+    };
     for root in roots {
         let root = std::fs::canonicalize(root).map_err(|_| SealError::KeyFile)?;
         if key.starts_with(&root) {
