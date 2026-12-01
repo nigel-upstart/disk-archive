@@ -451,6 +451,11 @@ fn mutate(path: PathBuf) -> Result<(), Error> {
     std::fs::write(path, b"synthetic concurrent change").map_err(|_| Error::Io)
 }
 
+/// Explicit spool byte budget for the slow-store backpressure test: two 64 KiB admission
+/// units. Queue counts alone would admit three concurrent spools at workers=1/queue=1
+/// (prepare worker, prepared queue and upload worker), so this budget is the binding limit.
+const BACKPRESSURE_BYTE_BUDGET: u64 = 2 * 65_536;
+
 #[test]
 fn minimum_capacity_pipeline_has_backpressure_without_writer_deadlock()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -462,11 +467,55 @@ fn minimum_capacity_pipeline_has_backpressure_without_writer_deadlock()
         .enable_all()
         .build()?;
     runtime.block_on(async {
+        let gate = Arc::new(UploadGate::default());
         let mut slow = fixture.store();
         slow.delay = Duration::from_millis(5);
+        slow.upload_gate = Some(gate.clone());
         let store = Arc::new(slow);
-        let services = fixture.services(store.clone(), Arc::new(SyntheticScanner))?;
+        let mut services = fixture.services(store.clone(), Arc::new(SyntheticScanner))?;
+        services.preparer = UploadPreparer::new(
+            PrepareOptions {
+                bucket: "synthetic-archive".into(),
+                work_dir: fixture.work.clone(),
+                disk_budget: BACKPRESSURE_BYTE_BUDGET,
+                max_spool_bytes: 65_536,
+                multipart_threshold: 8 * 1_048_576,
+                part_size: 8 * 1_048_576,
+                checksum: ChecksumPolicy::Crc64Nvme,
+            },
+            disk_archive_storage::BlockingPool::from_shared(services.pool.semaphore()),
+        )?;
+        // A clone shares the exact disk semaphore and reservation gauge with the pipeline.
+        let preparer = services.preparer.clone();
         let observed = services.counters.clone();
+        // Hold the FIRST upload until the byte budget is fully reserved, i.e. one spool in
+        // flight, one queued and the prepare worker waiting for quota while every upstream
+        // queue fills. Later uploads sample in-flight reservations, then proceed.
+        let sampler = tokio::spawn({
+            let (gate, preparer) = (gate.clone(), preparer.clone());
+            async move {
+                let mut saturated_while_held = false;
+                let mut max_sample = 0;
+                for upload in 0..24 {
+                    gate.entered.notified().await;
+                    if upload == 0 {
+                        saturated_while_held =
+                            tokio::time::timeout(Duration::from_secs(10), async {
+                                while preparer.reserved_disk_bytes() < BACKPRESSURE_BYTE_BUDGET {
+                                    tokio::time::sleep(Duration::from_millis(1)).await;
+                                }
+                            })
+                            .await
+                            .is_ok();
+                        // Let upstream stages settle against the full queues before release.
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    max_sample = max_sample.max(preparer.reserved_disk_bytes());
+                    gate.release.notify_one();
+                }
+                (saturated_while_held, max_sample)
+            }
+        });
         let report = tokio::time::timeout(
             Duration::from_secs(30),
             pipeline::run(
@@ -477,18 +526,34 @@ fn minimum_capacity_pipeline_has_backpressure_without_writer_deadlock()
             ),
         )
         .await??;
+        let (saturated_while_held, max_sample) =
+            tokio::time::timeout(Duration::from_secs(5), sampler).await??;
         assert_eq!(report.deleted, 24);
         assert_eq!(report.retained, 0);
         assert!(report.peak_active_stages <= options().workers * 4);
         assert!(report.peak_live_items <= 4 * (options().workers + options().queue_capacity) + 1);
         assert!(report.peak_live_items < 24);
+        // Byte backpressure: the budget was reached while an upload was held, never exceeded,
+        // and fully released after drain. While held, discovery, both upstream queues, the
+        // scan worker, the quota-blocked prepare worker, the prepared queue and the upload
+        // worker all owned an item at once.
+        assert!(saturated_while_held);
+        assert_eq!(max_sample, BACKPRESSURE_BYTE_BUDGET);
         assert_eq!(
-            report.process_spawns,
-            observed
-                .snapshot()
-                .map_err(|_| Error::Worker)?
-                .process_spawns
+            preparer.peak_reserved_disk_bytes(),
+            BACKPRESSURE_BYTE_BUDGET
         );
+        assert_eq!(preparer.reserved_disk_bytes(), 0);
+        assert!(report.peak_live_items >= 7);
+        // Logical temporary bytes (snapshot, rewrite and gzip spool, not RAM or RSS): at most
+        // one snapshot plus one rewrite per CPU job, plus spools inside the reserved budget.
+        let snapshot = observed.snapshot().map_err(|_| Error::Worker)?;
+        let cpu_jobs = u64::try_from(options().cpu_jobs)?;
+        assert!(
+            snapshot.peak_temp_bytes
+                <= BACKPRESSURE_BYTE_BUDGET + cpu_jobs * 2 * options().max_file_bytes
+        );
+        assert_eq!(report.process_spawns, snapshot.process_spawns);
         assert_eq!(report.process_spawns, 0);
         assert_eq!(store.puts.load(Ordering::SeqCst), 24);
         assert_eq!(store.manifests.load(Ordering::SeqCst), 1);
