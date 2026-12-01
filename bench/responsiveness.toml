@@ -1,0 +1,44 @@
+# Pre-registered acceptance limits for issue #3 (memory under backpressure and
+# runtime-worker responsiveness). Committed BEFORE the first full-workload run;
+# changing a limit after observing a result is a new pre-registration, not a fix.
+# Record-only diagnostics: this file is not read by bench/gate.py or policy.toml and
+# never activates a performance baseline.
+
+[workload]
+# The same seeded 89-file corpus, pipeline options and storage budgets as perf-pipeline.
+corpus_revision = "agent-jsonl-v2"
+corpus_seed = 488
+runtime_worker_threads = 2
+max_blocking_threads = 4
+pipeline_workers = 2
+queue_capacity = 2
+cpu_jobs = 2
+# Deliberately slow loopback S3: every proxied request waits this long before forwarding,
+# so uploads are the bottleneck and every upstream queue fills.
+mock_delay_ms = 50
+
+[memory]
+# Explicit byte budgets (logical bytes, not RSS). Peaks must not exceed them.
+spool_disk_budget_bytes = 67_108_864      # UploadPreparer disk_budget: queued + in-flight spools
+store_in_flight_bytes = 33_554_432        # SdkStore transfer-manager memory budget
+# Logical snapshot/rewrite/spool bytes: spool budget + one snapshot and one rewrite per CPU job.
+temp_bytes_budget = 100_663_296           # 64 MiB + 2 jobs * 2 * 8 MiB max_file_bytes
+# Pipeline queues must be observed full: peak live items == 4 * (workers + queue) + 1.
+require_full_queues = true
+# Process peak RSS is reported separately and is not an acceptance limit.
+
+[responsiveness]
+# Every task poll on a runtime worker during pipeline::run (blocking-pool jobs excluded).
+# Poll duration = on_before_task_poll .. on_after_task_poll on the same worker thread.
+max_poll_ms = 25.0
+# At most 0.1% of polls may exceed 1 ms (p99.9 <= 1 ms).
+poll_over_1ms_max_fraction = 0.001
+# Scheduler delay = Tokio schedule latency (scheduled -> poll start) for every poll.
+max_schedule_delay_ms = 100.0
+# At most 1% of polls may wait more than 5 ms to be polled (p99 <= 5 ms).
+schedule_delay_over_5ms_max_fraction = 0.01
+
+[telemetry]
+# Hooks are synchronous and unbuffered; every armed poll must have a matching completion
+# and a schedule-latency value. Any dropped, unbalanced or missing sample fails the run.
+max_dropped = 0
