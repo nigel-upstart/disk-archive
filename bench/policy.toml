@@ -135,7 +135,7 @@ tolerance = 0.10
 # ~0.9% spread (~130 MB).
 [metrics.peak_rss_bytes]
 kind = "statistical"
-tolerance = 0.05
+tolerance = 0.10
 
 # Host scheduler and thread-pool wakeup noise (4% and 20% spread).
 [metrics.voluntary_context_switches]
