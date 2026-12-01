@@ -5,8 +5,11 @@
 
 This document reviews the first public-runner baseline candidate. It also records why the
 current `perf` checks fail and the unchanged-main noise evidence. It does not change the gate,
-policy tolerances, `noise_study_complete` or `resource_ceilings`. The baseline file it describes
-is a byte-identical copy of one sanitized hosted `current.json`; CI did not write or raise it.
+policy tolerances, `noise_study_complete` or `resource_ceilings`. The candidate it describes,
+`bench/candidates/run-46541408370.json`, is a byte-identical copy of one sanitized hosted
+`current.json`. It is stored **outside** `bench/baseline/` on purpose: the gate selects any file
+there automatically, so this candidate stays inactive and `first_public_bootstrap` stays eligible.
+CI did not write or raise it.
 
 ## Why current `perf` checks fail
 
@@ -16,12 +19,14 @@ Examples: push [46521848306](https://github.com/nigel-upstart/disk-archive/actio
 and PR [46517163634](https://github.com/nigel-upstart/disk-archive/actions/runs/46517163634).
 This is the intended fail-closed behavior, not a harness defect.
 
-A pull request that adds the baseline also fails its own `perf` check, by design. Hosted PR runs read
-ceilings only from the base tree, and `reviewed_baseline` rejects any PR that creates, edits or
-deletes `bench/baseline/**/*.json`. The separately reviewed promotion workflow described in
-issue 7 does not exist yet. Merging a baseline PR also permanently disables
-`first_public_bootstrap`, because bootstrap requires that no baseline JSON exists anywhere
-in `main` history.
+A future activation pull request that moves a candidate into `bench/baseline/` will fail its
+own `perf` check, by design. Hosted PR runs read ceilings only from the base tree, and
+`reviewed_baseline` rejects any PR that creates, edits or deletes `bench/baseline/**/*.json`.
+The separately reviewed promotion workflow described in issue 7 does not exist yet
+([#49](https://github.com/nigel-upstart/disk-archive/issues/49)). Merging such a change also
+permanently disables `first_public_bootstrap`, because bootstrap requires that no baseline JSON
+exists anywhere in `main` history. Changes that touch `bench/baseline/` must therefore be
+squash-merged, so no intermediate commit carries baseline JSON into `main` history.
 
 ## Candidate provenance
 
@@ -35,7 +40,7 @@ as stale rather than reused for newer code.
 | --- | --- |
 | Run | [46541408370](https://github.com/nigel-upstart/disk-archive/actions/runs/46541408370) (`workflow_dispatch`, `first_public_bootstrap=true`, mode `bootstrap-record-only`) |
 | Source | `main` @ `c2964b88ce2fcfdaf3a763c9a13bce2c5816230f`, `source_dirty=false` |
-| `current.json` SHA-256 | `11faae358a5f5ab0bc85b3abb654c9ac91f53b5c788cee8d97acc62c8c00d4b1` (committed file is byte-identical) |
+| `current.json` SHA-256 | `11faae358a5f5ab0bc85b3abb654c9ac91f53b5c788cee8d97acc62c8c00d4b1` (`bench/candidates/run-46541408370.json` is byte-identical) |
 | Runner | `ubuntu24` image `20261122.23.1`, kernel `7.0.0-1018-aws`, Intel Xeon 6975P-C, `nproc` 4 |
 | Compiler/tools | rustc 1.99.0, LLVM 23.1.1, `x86_64-unknown-linux-gnu`, profile `release`, flags digest `b7a16a19…`, valgrind 3.22.0, gungraun-runner 0.20.0 |
 | Workload | rules `98b67a02…`, corpus revision `8d31a81e…`, 2 workers / 2 CPU jobs / queue 2 |
@@ -126,4 +131,4 @@ These runs measured older source with one shared binary per commit. They are gat
 | `perf` job exists, is required, writes a job summary | Job and summary exist. **Not required:** `protect main` ruleset is disabled and lists only `CI` ([#49](https://github.com/nigel-upstart/disk-archive/issues/49)). |
 | Regression self-test via a throwaway PR | **Not done.** PR runs stop at `blocked-missing-baseline` until a baseline is on `main`. A PR that carries both a baseline and an injected regression is rejected by the baseline guard. |
 | Ten unchanged-`main` reruns, zero false failures | **Ran, failed:** see the noise table. Tolerances were not changed. |
-| Initial baseline after the visibility flip, with legacy-equivalent comparison | Candidate prepared here. **Activation blocked** by the false failures above and the missing promotion path ([#49](https://github.com/nigel-upstart/disk-archive/issues/49)). No trufflehog comparison collector exists ([#48](https://github.com/nigel-upstart/disk-archive/issues/48)). |
+| Initial baseline after the visibility flip, with legacy-equivalent comparison | **Open.** A reviewed candidate is stored inactive in `bench/candidates/`. Activation is blocked by the false failures above and the missing promotion path ([#49](https://github.com/nigel-upstart/disk-archive/issues/49)). No trufflehog comparison collector exists ([#48](https://github.com/nigel-upstart/disk-archive/issues/48)). |

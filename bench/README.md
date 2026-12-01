@@ -1,6 +1,6 @@
 # Performance harness — implementation in progress
 
-**Owner:** repository maintainer · **Status:** partial; first baseline candidate under review
+**Owner:** repository maintainer · **Status:** partial; no active baseline, candidate under review
 **Last updated:** 2026-12-01 · **Links:** issue #7, [first baseline review](../docs/perf-baseline-review.md)
 
 ## Measurements and corpus
