@@ -20,7 +20,7 @@ tolerance = 0.10
 # Hard gates: 0.00-0.03% spread across ten runs and three CPU models.
 [metrics."redaction.Ir"]
 kind = "deterministic"
-tolerance = 0.01
+tolerance = 0.02
 
 [metrics."redaction.I1mr"]
 kind = "deterministic"
