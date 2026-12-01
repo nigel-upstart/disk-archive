@@ -1,7 +1,7 @@
 # Dependency and toolchain policy
 
-**Owner:** Maintainers · **Status:** Active · **Last updated:** 2026-11-25
-**Links:** [crypto/native ADR](adr/006-crypto-provider.md), [scanner ADR](adr/005-scanner.md)
+**Owner:** Maintainers · **Status:** Active · **Last updated:** 2026-11-30
+**Links:** [crypto/native ADR](adr/006-crypto-provider.md), [scanner ADR](adr/005-scanner.md), [sealing ADR](adr/008-recoverable-span-sealing.md)
 
 Prefer registry dependencies with a committed lockfile. Git dependencies require a full immutable
 40-hex commit revision, never a tag or branch. Record repository, revision, purpose, feature set,
@@ -244,6 +244,20 @@ collector profiles, the collector's source in LCOV, and the unchanged 90% line g
 are mandatory. Temporary coverage files are removed on success or failure. Production
 Verus proofs, all semantic mutations, cfg-divergence controls, ordinary nextest/doc/
 Python tests and golden parity remain mandatory; no result is memoized.
+
+## Recoverable sealing primitive (issue 41)
+
+`disk-archive-sealing` adds direct edges only to packages already in the lockfile:
+`aws-lc-rs =1.19.0` (Apache-2.0 OR ISC, aws/aws-lc-rs; direct defaults disabled,
+`aws-lc-sys` and `alloc` selected), `base64 =0.23.1` (the scanner's version, MIT OR
+Apache-2.0), `rustix 1.1.6` with `fs`/`process` (as in the archiver) and `zeroize`.
+Dev-only edges are the workspace scanner, `serde_json` and `tempfile`. On 2026-11-30
+`cargo tree -e features -i aws-lc-rs` showed the same resolved set before and after
+(`alloc`, `aws-lc-sys`, `default`, `prebuilt-nasm`, `ring-io`, `ring-sig-verify`). No
+package, advisory, license or duplicate-version exception was added. The crate is not
+a dependency of the archiver; [ADR 008](adr/008-recoverable-span-sealing.md) records
+what must be decided before it is. Recheck the AEAD and RNG APIs whenever `aws-lc-rs`
+moves through rustls or catalog updates.
 
 ## Required production admission evidence
 

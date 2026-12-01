@@ -131,6 +131,11 @@ secrets. The mandatory whole-output detector re-scan therefore remains part of a
 remaining findings, drop offending lines and re-scan once more; anything still detected is
 `blocked`, never uploaded or deleted. Empty/truncated/error scans cannot masquerade as clean.
 
+Redaction stays irreversible. `crates/sealing` provides an authenticated, recoverable
+alternative for flagged spans, but it is not wired into the pipeline. Enabling it
+puts recoverable secrets in archive objects, so [ADR 008](adr/008-recoverable-span-sealing.md)
+records the threat model and the owner decisions required first.
+
 Secret ownership belongs to the adapter: short-lived values, zeroizing buffers where supported,
 no serialization of raw findings, and explicit review of upstream copies. The reference kernel attempts ordinary `fill(0)` on owned NeedleSet fields and bounded-replacement
 intermediate buffers when dropped, but the compiler may erase those writes. This does not wipe
