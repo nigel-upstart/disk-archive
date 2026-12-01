@@ -26,7 +26,7 @@ redacting.
 | --- | --- | --- |
 | Bucket reader without the key | Learns nothing about flagged values | Learns span count, approximate lengths, labels and key ids |
 | Bucket reader who obtains the key | Learns nothing | Recovers **every** sealed secret in every object sealed under that key |
-| Attacker who modifies a marker or moves it to another context | Not applicable | Recovery fails (authenticated). Reordering or duplicating valid markers **within the same context** is not detected, because markers are not bound to position. |
+| Attacker who modifies a marker or moves it to another context | Not applicable | Recovery fails (authenticated). Reordering or duplicating valid markers **within the same context** is not detected, because markers are not bound to position. Deleting a whole marker, or corrupting its prefix so it is no longer recognized, is also not detected; recovery then keeps those bytes as ordinary text. |
 | Operator loses the key without a backup | Not applicable | Equivalent to redaction: the spans are unrecoverable |
 | Key file is discovered by the archiver itself | Not applicable | Refused: key paths inside roots or the work directory are rejected |
 | Undetected secret (scanner miss) | Uploaded | Uploaded. Sealing does not improve detection. |
@@ -70,10 +70,12 @@ compared with redaction. It only moves the trust boundary from "nothing recovera
   that user and grant no group/other access. Writing never overwrites an existing
   file. `ensure_outside_roots` rejects key paths that resolve inside a configured
   root or the work directory.
-- **Recovery is fail-closed:** a malformed marker, unknown key id, wrong key, wrong
+- **Recovery is fail-closed for recognized markers:** a malformed marker, unknown key id, wrong key, wrong
   context or tampered byte fails the entire `restore` call and returns no partial
   output. Every `[ENCRYPTED-SECRET:` occurrence is reserved, so an unsupported version
-  fails instead of passing through. `seal_spans` refuses input that already contains that prefix outside
+  fails instead of passing through. Bytes that no longer start with the family prefix
+  are not markers and are not authenticated, so recovery does not detect a removed
+  or prefix-corrupted marker. `seal_spans` refuses input that already contains that prefix outside
   the sealed spans, so `restore` is an exact byte-for-byte inverse. It never guesses.
 
 The default archive path, frozen goldens and verified kernels are unchanged by this
