@@ -209,7 +209,8 @@ and observed output-file counts are now exposed; raw tool output is not forwarde
 or persisted. Successfully compiled release inputs can be cached even when a later
 measurement fails, with unchanged trusted-ref/compiler/native-key restrictions;
 this neither marks the measurement green nor caches runtime inputs/reports.
-Real hosted Linux/Valgrind/resource results,
-required-check activation, baseline approval/ratchet wiring, ten unchanged-main
-hosted noise runs and the throwaway regression PR remain pending.
+Required-check activation, baseline approval/ratchet wiring and the throwaway regression
+PR remain pending. The [first baseline review](../docs/perf-baseline-review.md) records
+ten historical unchanged-main hosted runs (one candidate plus nine reruns), including
+false failures; the zero-failure noise acceptance remains unmet.
 Unit controls do not satisfy those acceptance criteria or close issue #7.
