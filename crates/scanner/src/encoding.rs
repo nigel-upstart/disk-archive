@@ -163,6 +163,8 @@ impl<'a> Provenance<'a> {
             let mut at = 0;
             while let Some(found) = self.source.get(at..).and_then(|rest| finder.find(rest)) {
                 let start = at + found;
+                // Overlapping matches each cost a comparison; charge them too.
+                budget.charge_work(form.len())?;
                 if !aligned(start) || !aligned(start + form.len()) {
                     return Ok(false);
                 }
