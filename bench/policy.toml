@@ -1,13 +1,26 @@
 version = 1
-# Provisional until ten unchanged-main hosted runs calibrate noise. No baseline
-# exists before publication and CI must never create/raise one automatically.
+# Issue #52 calibration from the ten-run unchanged-source study in
+# docs/perf-baseline-review.md. Classes (see bench/README.md):
+#   hard gates      - exact invariants (compare.py) and the stable redaction /
+#                     gzip_sha256 Callgrind counters;
+#   guardrails      - coarse same-toolchain scanner.Ir, same-CPU wall/cpu_total and
+#                     peak RSS, and the peak_temp_bytes resource envelope;
+#   advisory        - runner-noise rusage and scanner cache sub-counters (#46).
+# No baseline exists before reviewed activation (#49); CI must never create or
+# raise one. noise_study_complete stays false until that reviewed activation.
 noise_study_complete = false
 bootstrap_rounds = 4000
 minimum_samples = 10
 
+# Interim envelope until a reviewed resource_ceilings.peak_temp_bytes exists (#47).
+# A reviewed baseline ceiling always takes precedence over this headroom.
+[resources.peak_temp_bytes]
+tolerance = 0.10
+
+# Hard gates: 0.00-0.03% spread across ten runs and three CPU models.
 [metrics."redaction.Ir"]
 kind = "deterministic"
-tolerance = 0.02
+tolerance = 0.01
 
 [metrics."redaction.I1mr"]
 kind = "deterministic"
@@ -33,62 +46,73 @@ tolerance = 0.02
 kind = "deterministic"
 tolerance = 0.02
 
+# Guardrail: total scanner instructions cluster ~0.66% apart on unchanged source.
 [metrics."scanner.Ir"]
 kind = "deterministic"
-tolerance = 0.02
+tolerance = 0.03
 
+# Advisory until #46: scanner cache sub-counters varied up to ~18% on the same binary.
 [metrics."scanner.I1mr"]
 kind = "deterministic"
 tolerance = 0.02
+gate = "advisory"
 
 [metrics."scanner.D1mr"]
 kind = "deterministic"
 tolerance = 0.02
+gate = "advisory"
 
 [metrics."scanner.D1mw"]
 kind = "deterministic"
 tolerance = 0.02
+gate = "advisory"
 
 [metrics."scanner.ILmr"]
 kind = "deterministic"
 tolerance = 0.02
+gate = "advisory"
 
 [metrics."scanner.DLmr"]
 kind = "deterministic"
 tolerance = 0.02
+gate = "advisory"
 
 [metrics."scanner.DLmw"]
 kind = "deterministic"
 tolerance = 0.02
+gate = "advisory"
 
+# Hard gates: 0.00% spread. Cache counters allow harmless code-layout changes;
+# the instruction count stays tight.
 [metrics."gzip_sha256.Ir"]
 kind = "deterministic"
-tolerance = 0.02
+tolerance = 0.01
 
 [metrics."gzip_sha256.I1mr"]
 kind = "deterministic"
-tolerance = 0.02
+tolerance = 0.05
 
 [metrics."gzip_sha256.D1mr"]
 kind = "deterministic"
-tolerance = 0.02
+tolerance = 0.05
 
 [metrics."gzip_sha256.D1mw"]
 kind = "deterministic"
-tolerance = 0.02
+tolerance = 0.05
 
 [metrics."gzip_sha256.ILmr"]
 kind = "deterministic"
-tolerance = 0.02
+tolerance = 0.05
 
 [metrics."gzip_sha256.DLmr"]
 kind = "deterministic"
-tolerance = 0.02
+tolerance = 0.05
 
 [metrics."gzip_sha256.DLmw"]
 kind = "deterministic"
-tolerance = 0.02
+tolerance = 0.05
 
+# Same-CPU guardrails (~1-1.5% same-CPU spread). Different CPU/nproc is advisory.
 [metrics.wall]
 kind = "statistical"
 tolerance = 0.10
@@ -103,18 +127,21 @@ tolerance = 0.10
 kind = "advisory"
 tolerance = 0.10
 
+# 82% spread at ~0.16-0.29 s: kernel and I/O jitter.
 [metrics.cpu_system]
 kind = "advisory"
 tolerance = 0.10
 
+# ~0.9% spread (~130 MB).
 [metrics.peak_rss_bytes]
 kind = "statistical"
-tolerance = 0.10
+tolerance = 0.05
 
+# Host scheduler and thread-pool wakeup noise (4% and 20% spread).
 [metrics.voluntary_context_switches]
-kind = "statistical"
+kind = "advisory"
 tolerance = 0.10
 
 [metrics.involuntary_context_switches]
-kind = "statistical"
+kind = "advisory"
 tolerance = 0.10
