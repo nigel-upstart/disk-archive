@@ -1,0 +1,27 @@
+[package]
+name = "disk-archive-sealing"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Opt-in recoverable sealing of flagged secret spans (not wired into the archive pipeline)"
+
+[dependencies]
+# Already resolved through rustls and the scanner catalog (ADR 006). Direct
+# defaults are disabled; feature unification still selects the existing set.
+aws-lc-rs = { version = "=1.19.0", default-features = false, features = [
+  "aws-lc-sys",
+  "alloc",
+] }
+base64 = "=0.23.1"
+rustix = { version = "1.1.6", features = ["fs", "process"] }
+zeroize = "1.9.1"
+
+[dev-dependencies]
+disk-archive-scanner = { path = "../scanner", version = "=0.1.0" }
+serde_json = "1.0.154"
+tempfile = "3.27.0"
+
+[lints]
+workspace = true

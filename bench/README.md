@@ -1,7 +1,7 @@
 # Performance harness — implementation in progress
 
-**Owner:** repository maintainer · **Status:** partial; private runs record-only
-**Last updated:** 2026-10-24 · **Links:** issue #7, [temporary checkpoint](../plan/I.md)
+**Owner:** repository maintainer · **Status:** partial; no active baseline, candidate under review
+**Last updated:** 2026-12-01 · **Links:** issue #7, [first baseline review](../docs/perf-baseline-review.md)
 
 ## Measurements and corpus
 
@@ -171,10 +171,10 @@ Creation, deletion, edits, renames, additional files and symlink aliases fail;
 this collector cannot self-approve a baseline change. Bootstrap history checking
 covers baseline JSON recursively, not only direct children.
 The separately approved publication/promotion/ratchet workflow remains future work.
-Draft PR #23 has started hosted execution; no completed hosted performance result
-is claimed yet. GitHub returns 403 for required branch checks on this private personal
-repository without a paid upgrade/publication. Neither is authorized; required-check
-activation therefore remains an explicit external blocker, not a passing claim.
+Completed public-main bootstrap runs and the first baseline candidate are reviewed in
+[the first baseline review](../docs/perf-baseline-review.md), including the unchanged-source
+false failures that still block a green gate. The repository is now public, but `perf` is
+not a required check: the `protect main` ruleset is disabled and lists only `CI`.
 
 Local explicit commands are `task bench:build -- --receipt target/perf-build.json`,
 `task bench:kernels -- --build target/perf-build.json --output target/perf-kernels.json`
@@ -211,7 +211,8 @@ and observed output-file counts are now exposed; raw tool output is not forwarde
 or persisted. Successfully compiled release inputs can be cached even when a later
 measurement fails, with unchanged trusted-ref/compiler/native-key restrictions;
 this neither marks the measurement green nor caches runtime inputs/reports.
-Real hosted Linux/Valgrind/resource results,
-required-check activation, baseline approval/ratchet wiring, ten unchanged-main
-hosted noise runs and the throwaway regression PR remain pending.
+Required-check activation, baseline approval/ratchet wiring and the throwaway regression
+PR remain pending. The [first baseline review](../docs/perf-baseline-review.md) records
+ten historical unchanged-main hosted runs (one candidate plus nine reruns), including
+false failures; the zero-failure noise acceptance remains unmet.
 Unit controls do not satisfy those acceptance criteria or close issue #7.
