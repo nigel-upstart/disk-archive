@@ -13,7 +13,7 @@ use std::{
     future::Future,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -68,10 +68,16 @@ thread_local! {
     static START: Cell<Option<(Instant, bool)>> = const { Cell::new(None) };
 }
 
+/// High bit of `Probe::window`: set while the measurement window is open.
+const ARMED: u64 = 1 << 63;
+
 #[derive(Default)]
 struct Probe {
-    armed: AtomicBool,
-    begun: AtomicU64,
+    /// `ARMED` flag plus the count of polls registered while armed. Observing the flag and
+    /// registering a poll is one atomic step, so once `disarm` clears the flag the count
+    /// is final and no callback can register an armed poll afterwards.
+    window: AtomicU64,
+    /// Published only after a sample's histogram updates, so it marks readable samples.
     completed: AtomicU64,
     all_polls: AtomicU64,
     unbalanced: AtomicU64,
@@ -83,11 +89,13 @@ struct Probe {
 
 impl Probe {
     fn before(&self) {
-        let armed = self.armed.load(Ordering::SeqCst);
         self.all_polls.fetch_add(1, Ordering::Relaxed);
-        if armed {
-            self.begun.fetch_add(1, Ordering::Relaxed);
-        }
+        let armed = self
+            .window
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |state| {
+                (state & ARMED != 0).then(|| state + 1)
+            })
+            .is_ok();
         let start = Instant::now();
         let replaced = START.try_with(|slot| slot.replace(Some((start, armed))));
         match replaced {
@@ -105,7 +113,6 @@ impl Probe {
         let end = Instant::now();
         match START.try_with(Cell::take) {
             Ok(Some((start, true))) => {
-                self.completed.fetch_add(1, Ordering::Relaxed);
                 self.poll
                     .record(end.saturating_duration_since(start), &self.dropped);
                 match latency {
@@ -115,6 +122,7 @@ impl Probe {
                             .fetch_add(1, Ordering::Relaxed);
                     }
                 }
+                self.completed.fetch_add(1, Ordering::SeqCst);
             }
             Ok(Some((_, false))) => {}
             Ok(None) => {
@@ -234,12 +242,12 @@ impl Session {
 
     pub(crate) fn arm(&self) -> Result<(), ()> {
         self.window.lock().map_err(|_| ())?.0 = Some(Instant::now());
-        self.probe.armed.store(true, Ordering::SeqCst);
+        self.probe.window.fetch_or(ARMED, Ordering::SeqCst);
         Ok(())
     }
 
     pub(crate) fn disarm(&self) -> Result<(), ()> {
-        self.probe.armed.store(false, Ordering::SeqCst);
+        self.probe.window.fetch_and(!ARMED, Ordering::SeqCst);
         let mut window = self.window.lock().map_err(|_| ())?;
         let start = window.0.take().ok_or(())?;
         window.1 = start.elapsed();
@@ -250,8 +258,11 @@ impl Session {
     /// so this waits (bounded) until every armed poll has a completion.
     pub(crate) async fn receipt(&self, observed: Observed) -> Result<Receipt, ()> {
         let deadline = Instant::now() + Duration::from_secs(5);
-        while self.probe.completed.load(Ordering::SeqCst) < self.probe.begun.load(Ordering::SeqCst)
-        {
+        let begun = self.probe.window.load(Ordering::SeqCst);
+        if begun & ARMED != 0 {
+            return Err(());
+        }
+        while self.probe.completed.load(Ordering::SeqCst) < begun {
             if Instant::now() > deadline {
                 return Err(());
             }
@@ -279,7 +290,7 @@ impl Session {
                 bounds_us: BOUNDS_US.to_vec(),
                 window_seconds: self.window.lock().map_err(|_| ())?.1.as_secs_f64(),
                 polls: probe.completed.load(Ordering::SeqCst),
-                begun: probe.begun.load(Ordering::SeqCst),
+                begun,
                 unbalanced: probe.unbalanced.load(Ordering::SeqCst),
                 missing_schedule_latency: probe.missing_schedule_latency.load(Ordering::SeqCst),
                 dropped: probe.dropped.load(Ordering::SeqCst),
