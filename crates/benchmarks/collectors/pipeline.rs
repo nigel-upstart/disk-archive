@@ -3,6 +3,11 @@
 //! new owned `TempDir`, injects fixed mock credentials and writes metadata to a new file.
 #![forbid(unsafe_code)]
 
+// Record-only issue #3 stall/byte telemetry; see bench/responsiveness.py. Without both the
+// feature and `--cfg tokio_unstable` this binary is the unchanged perf-gate collector.
+#[cfg(all(feature = "responsiveness", tokio_unstable))]
+mod responsiveness;
+
 use disk_archive::{
     blocking::BlockingPool,
     pipeline::{self, Options, Services},
@@ -40,6 +45,8 @@ use zeroize::Zeroizing;
 const MAX_BYTES: u64 = 8 * 1_048_576;
 const BLOCKED: &str = "encoded-blocked.jsonl";
 const BUCKET: &str = "synthetic-archive";
+const DISK_BUDGET: u64 = 64 * 1_048_576;
+const IN_FLIGHT_BYTES: usize = 32 * 1_048_576;
 
 type Result<T> = std::result::Result<T, ()>;
 
@@ -490,6 +497,55 @@ struct Receipt {
     binary_sha256: String,
     exact: Exact,
     advisory: Advisory,
+    // Absent from every perf-gate build, so its receipt bytes are unchanged.
+    #[cfg(all(feature = "responsiveness", tokio_unstable))]
+    responsiveness: responsiveness::Receipt,
+}
+
+/// Perf-gate build: no hooks, no delay, mock work inline on the measured runtime.
+#[cfg(not(all(feature = "responsiveness", tokio_unstable)))]
+struct Telemetry {
+    delay: Duration,
+}
+#[cfg(not(all(feature = "responsiveness", tokio_unstable)))]
+impl Telemetry {
+    const fn delay(&self) -> Duration {
+        self.delay
+    }
+}
+#[cfg(all(feature = "responsiveness", tokio_unstable))]
+type Telemetry = responsiveness::Session;
+
+/// Run synthetic mock/proxy work: inline for the perf gate, on a separate uninstrumented
+/// runtime for the responsiveness build so mock polls are not attributed to the archiver.
+async fn side<F>(telemetry: &Telemetry, future: F) -> Result<F::Output>
+where
+    F: std::future::Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    #[cfg(all(feature = "responsiveness", tokio_unstable))]
+    return telemetry.side(future).await;
+    #[cfg(not(all(feature = "responsiveness", tokio_unstable)))]
+    {
+        let _ = telemetry;
+        Ok(future.await)
+    }
+}
+
+fn preparer(fixture: &Fixture, pool: &BlockingPool) -> Result<UploadPreparer> {
+    UploadPreparer::new(
+        PrepareOptions {
+            bucket: BUCKET.into(),
+            work_dir: fixture.work.clone(),
+            disk_budget: DISK_BUDGET,
+            max_spool_bytes: 16 * 1_048_576,
+            multipart_threshold: 5_242_880,
+            part_size: 5_242_880,
+            checksum: ChecksumPolicy::Crc64Nvme,
+        },
+        disk_archive_storage::BlockingPool::from_shared(pool.semaphore()),
+    )
+    .map_err(|_| ())
 }
 
 fn receipt(
@@ -498,6 +554,7 @@ fn receipt(
     resources: &disk_archive_metrics::Snapshot,
     rows: usize,
     catalog_init_seconds: f64,
+    #[cfg(all(feature = "responsiveness", tokio_unstable))] telemetry: responsiveness::Receipt,
 ) -> Result<Receipt> {
     check(
         resources.process_spawns == 0
@@ -524,10 +581,12 @@ fn receipt(
             verified_retained: 1,
             catalog_init_seconds,
         },
+        #[cfg(all(feature = "responsiveness", tokio_unstable))]
+        responsiveness: telemetry,
     })
 }
 
-async fn collect(corpus: &Path, binary_sha256: String) -> Result<Receipt> {
+async fn collect(corpus: &Path, binary_sha256: String, telemetry: Telemetry) -> Result<Receipt> {
     let fixture = fixture(corpus)?;
     let config = Arc::new(configuration(&fixture)?);
     let pool = BlockingPool::new(2).map_err(|_| ())?;
@@ -540,51 +599,59 @@ async fn collect(corpus: &Path, binary_sha256: String) -> Result<Receipt> {
         .map_err(|_| ())?,
     );
     let catalog_init_seconds = start.elapsed().as_secs_f64();
-    let mock = MockS3::start().await.map_err(|_| ())?;
-    let proxy = MeasuringProxy::around_mock(&mock).await.map_err(|_| ())?;
+    let mock = side(&telemetry, MockS3::start()).await?.map_err(|_| ())?;
+    let endpoint = mock.endpoint().to_owned();
+    let delay = telemetry.delay();
+    let proxy = side(&telemetry, async move {
+        MeasuringProxy::start_delayed(&endpoint, delay).await
+    })
+    .await?
+    .map_err(|_| ())?;
     let store_options = StoreOptions {
         bucket: BUCKET.into(),
         multipart_threshold: 5_242_880,
         part_size: 5_242_880,
         concurrency: 2,
-        in_flight_bytes: 32 * 1_048_576,
+        in_flight_bytes: IN_FLIGHT_BYTES,
     };
     let store = Arc::new(SdkStore::new(proxy.client(&mock), store_options).map_err(|_| ())?);
     let counters = Arc::new(Counters::default());
+    let preparer = preparer(&fixture, &pool)?;
     let services = Services {
         pool: pool.clone(),
         scanner: scanner.clone(),
         store: store.clone(),
-        preparer: UploadPreparer::new(
-            PrepareOptions {
-                bucket: BUCKET.into(),
-                work_dir: fixture.work.clone(),
-                disk_budget: 64 * 1_048_576,
-                max_spool_bytes: 16 * 1_048_576,
-                multipart_threshold: 5_242_880,
-                part_size: 5_242_880,
-                checksum: ChecksumPolicy::Crc64Nvme,
-            },
-            disk_archive_storage::BlockingPool::from_shared(pool.semaphore()),
-        )
-        .map_err(|_| ())?,
+        // Clones share the disk semaphore and its exact reservation gauge.
+        preparer: preparer.clone(),
         counters: counters.clone(),
     };
-    let report = pipeline::run(
-        config.clone(),
-        Options {
-            workers: 2,
-            queue_capacity: 2,
-            cpu_jobs: 2,
-            max_file_bytes: MAX_BYTES,
-            limit: None,
-            quiescent: true,
-        },
-        services,
-        CancellationToken::new(),
-    )
-    .await
-    .map_err(|_| ())?;
+    let options = Options {
+        workers: 2,
+        queue_capacity: 2,
+        cpu_jobs: 2,
+        max_file_bytes: MAX_BYTES,
+        limit: None,
+        quiescent: true,
+    };
+    #[cfg(all(feature = "responsiveness", tokio_unstable))]
+    telemetry.arm()?;
+    let report = pipeline::run(config.clone(), options, services, CancellationToken::new()).await;
+    #[cfg(all(feature = "responsiveness", tokio_unstable))]
+    telemetry.disarm()?;
+    let report = report.map_err(|_| ())?;
+    #[cfg(all(feature = "responsiveness", tokio_unstable))]
+    let observed = telemetry
+        .receipt(responsiveness::Observed {
+            spool_disk_budget_bytes: DISK_BUDGET,
+            peak_reserved_spool_bytes: preparer.peak_reserved_disk_bytes(),
+            store_in_flight_budget_bytes: u64::try_from(IN_FLIGHT_BYTES).map_err(|_| ())?,
+            peak_temp_bytes: counters.snapshot().map_err(|_| ())?.peak_temp_bytes,
+            peak_live_items: report.peak_live_items,
+            live_items_bound: 4 * (options.workers + options.queue_capacity) + 1,
+            peak_active_stages: report.peak_active_stages,
+        })
+        .await?;
+    drop(preparer);
     check(
         !report.cancelled
             && report.deleted == 89
@@ -597,14 +664,18 @@ async fn collect(corpus: &Path, binary_sha256: String) -> Result<Receipt> {
     let mut keys = verify_sources(&fixture, &config, &mock, &scanner, &rows, &mut bindings).await?;
     verify_manifests(&mock, &rows, &mut keys, &mut bindings).await?;
     check(mock.source_put_attempts() == 89)?;
-    let stats = proxy.finish(&bindings).await.map_err(|_| ())?;
-    mock.shutdown().await.map_err(|_| ())?;
+    let stats = side(&telemetry, async move { proxy.finish(&bindings).await })
+        .await?
+        .map_err(|_| ())?;
+    side(&telemetry, mock.shutdown()).await?.map_err(|_| ())?;
     receipt(
         binary_sha256,
         stats,
         &counters.snapshot().map_err(|_| ())?,
         rows.len(),
         catalog_init_seconds,
+        #[cfg(all(feature = "responsiveness", tokio_unstable))]
+        observed,
     )
 }
 
@@ -636,6 +707,21 @@ fn binary_digest() -> Result<String> {
 
 fn run() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    // Instrumented build: required trailing `--mock-delay-ms N` (1..=1000) for a slow mock.
+    #[cfg(all(feature = "responsiveness", tokio_unstable))]
+    let (args, delay) = {
+        let split = args.len().checked_sub(2).ok_or(())?;
+        let (args, tail) = args.split_at(split);
+        check(tail.first().is_some_and(|a| a == "--mock-delay-ms"))?;
+        let millis: u64 = tail
+            .get(1)
+            .and_then(|a| a.to_str())
+            .ok_or(())?
+            .parse()
+            .map_err(|_| ())?;
+        check((1..=1000).contains(&millis))?;
+        (args.to_vec(), Duration::from_millis(millis))
+    };
     check(
         matches!(args.len(), 4 | 6)
             && args.first().is_some_and(|a| a == "--corpus")
@@ -649,13 +735,19 @@ fn run() -> Result<()> {
     if args.len() == 6 {
         check(args.get(5).and_then(|a| a.to_str()) == Some(digest.as_str()))?;
     }
-    let runtime = tokio::runtime::Builder::new_multi_thread()
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder
         .worker_threads(2)
         .max_blocking_threads(4)
-        .enable_all()
-        .build()
-        .map_err(|_| ())?;
-    let receipt = runtime.block_on(collect(&corpus, digest))?;
+        .enable_all();
+    #[cfg(all(feature = "responsiveness", tokio_unstable))]
+    let telemetry = responsiveness::Session::new(&mut builder, delay, 2)?;
+    #[cfg(not(all(feature = "responsiveness", tokio_unstable)))]
+    let telemetry = Telemetry {
+        delay: Duration::ZERO,
+    };
+    let runtime = builder.build().map_err(|_| ())?;
+    let receipt = runtime.block_on(collect(&corpus, digest, telemetry))?;
     let data = serde_json::to_vec(&receipt).map_err(|_| ())?;
     let mut file = OpenOptions::new()
         .create_new(true)

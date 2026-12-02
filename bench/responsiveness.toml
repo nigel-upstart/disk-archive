@@ -16,6 +16,8 @@ cpu_jobs = 2
 # Deliberately slow loopback S3: every proxied request waits this long before forwarding,
 # so uploads are the bottleneck and every upstream queue fills.
 mock_delay_ms = 50
+# Independent collector processes; every sample must pass every limit.
+samples = 3
 
 [memory]
 # Explicit byte budgets (logical bytes, not RSS). Peaks must not exceed them.

@@ -8,6 +8,7 @@ use std::{
     pin::Pin,
     sync::{Arc, Mutex},
     task::{Context, Poll},
+    time::Duration,
 };
 
 use hyper::{
@@ -211,6 +212,19 @@ impl MeasuringProxy {
         Self::start(mock.endpoint()).await
     }
 
+    /// Like [`Self::around_mock`], but every proxied request first waits `delay` on the
+    /// Tokio timer: a deliberately slow loopback S3 for backpressure/stall measurements.
+    ///
+    /// # Errors
+    /// Missing/non-loopback fixture endpoint or listener failure.
+    #[cfg(feature = "sdk")]
+    pub async fn around_mock_delayed(
+        mock: &disk_archive_storage::test_support::MockS3,
+        delay: Duration,
+    ) -> Result<Self, ObservationError> {
+        Self::start_delayed(mock.endpoint(), delay).await
+    }
+
     /// Clone the fixture's fixed fake credentials/configuration and replace ONLY its endpoint.
     #[cfg(feature = "sdk")]
     #[must_use]
@@ -230,6 +244,14 @@ impl MeasuringProxy {
     /// # Errors
     /// Invalid/non-loopback target, listener failure or incomplete observations.
     pub async fn start(endpoint: &str) -> Result<Self, ObservationError> {
+        Self::start_delayed(endpoint, Duration::ZERO).await
+    }
+
+    /// Forward with a fixed per-request delay; zero is identical to [`Self::start`].
+    ///
+    /// # Errors
+    /// Invalid/non-loopback target, listener failure or incomplete observations.
+    pub async fn start_delayed(endpoint: &str, delay: Duration) -> Result<Self, ObservationError> {
         let target = loopback(endpoint)?;
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -262,7 +284,7 @@ impl MeasuringProxy {
                 tracker.spawn(async move {
                     let _permit = permit;
                     let audit = observed.clone();
-                    let service = service_fn(move |request| forward(request, http.clone(), observed.clone(), target));
+                    let service = service_fn(move |request| forward(request, http.clone(), observed.clone(), target, delay));
                     tokio::select! {
                         () = stop.cancelled() => {},
                         result = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(socket), service) => {
@@ -440,7 +462,11 @@ async fn forward(
     http: Client<HttpConnector, ObservedBody>,
     observed: Observation,
     target: SocketAddr,
+    delay: Duration,
 ) -> Result<Response<Incoming>, ObservationError> {
+    if !delay.is_zero() {
+        tokio::time::sleep(delay).await;
+    }
     let result = async {
         if request.uri().scheme().is_some() || !valid_path(request.uri().path()) {
             return Err(ObservationError);

@@ -244,3 +244,38 @@ PR remain pending. The [first baseline review](../docs/perf-baseline-review.md) 
 ten historical unchanged-main hosted runs (one candidate plus nine reruns), including
 false failures; the zero-failure noise acceptance remains unmet.
 Unit controls do not satisfy those acceptance criteria or close issue #7.
+
+## Backpressure and worker-stall check (issue #3)
+
+`task bench:responsiveness -- --output PATH` is record-only. It does not read
+`bench/baseline`, `policy.toml` or `gate.py`, and it never writes or activates a
+baseline. It builds `perf-pipeline` with the `responsiveness` feature and
+`RUSTFLAGS=--cfg tokio_unstable` into `target/responsiveness`. The perf-gate binary,
+its receipt bytes and its build cache stay as they are. Without both the feature and
+the cfg, the collector is the ordinary gate collector.
+
+The run uses the same seeded corpus, pipeline options and budgets as the gate. In
+addition, the loopback proxy delays every request by `mock_delay_ms`, so uploads are
+the bottleneck. The synthetic mock and proxy run on a separate runtime. Limits are
+fixed in `bench/responsiveness.toml` *before* any measurement; the evidence records
+the commit that last changed that file.
+
+- **Bytes.** `peak_reserved_spool_bytes` is the exact peak of reserved gzip-spool quota
+  (64 KiB units) across every `UploadPreparer` clone. It covers prepared uploads waiting
+  in queues plus uploads in flight. `peak_temp_bytes` is the exact peak of logical
+  snapshot, rewrite and spool bytes. Both are logical admission bytes, not RAM. Peak
+  live items must equal `4 * (workers + queue) + 1`, which shows every queue was full.
+  The SDK transfer-manager memory budget is enforced by the SDK; its peak is not
+  observable here. Process peak RSS comes from `bench/observe.py` and is reported
+  separately. Queue and byte limits are not an RSS guarantee.
+- **Stalls.** Tokio `on_before_task_poll`/`on_after_task_poll` hooks time every
+  runtime-worker poll during `pipeline::run` and read Tokio's per-poll schedule latency
+  (scheduled to poll start). Blocking-pool jobs are not task polls and are excluded.
+  The hooks only update atomics, so there is no buffer that can drop samples. The run
+  fails on any unbalanced, missing or dropped sample, or if the hook count is below
+  Tokio's own `worker_poll_count`. Histogram bounds are exact, so threshold fractions
+  are exact counts, not interpolated percentiles.
+
+`crates/archiver/tests/pipeline.rs` separately makes a 2 × 64 KiB spool budget the
+binding limit in the slow-store test. It holds the first upload until that budget is
+fully reserved while every upstream stage owns an item.
