@@ -208,10 +208,10 @@ These runs measured older source with one shared binary per commit. They are gat
 gate policy. The sections above describe the earlier policy and stay as recorded. The new
 classes and thresholds are in the [harness README](../bench/README.md#metric-classes-issue-52).
 In summary, runner-noise rusage and scanner cache sub-counters are advisory. `scanner.Ir`
-(+3%), same-CPU `wall`/`cpu_total` (+10%), `peak_rss_bytes` (+5%) and `peak_temp_bytes`
+(+3%), same-CPU `wall`/`cpu_total` (+10%), `peak_rss_bytes` (+10%) and `peak_temp_bytes`
 (recorded peak +10% without a reviewed ceiling) are coarse guardrails that still fail.
-Exact counters and the redaction/gzip_sha256 kernels (`Ir` +1%, cache events +2%/+5%) are
-hard gates. The candidate stays inactive in `bench/candidates/`. `noise_study_complete`,
+Exact counters and the redaction/gzip_sha256 kernels (`Ir` +2%/+1%, cache events +2%/+5%)
+are hard gates. The candidate stays inactive in `bench/candidates/`. `noise_study_complete`,
 `bench/baseline/` and `resource_ceilings` are unchanged. Activation remains the reviewed
 path in [#49](https://github.com/nigel-upstart/disk-archive/issues/49), and the envelope
 remains [#47](https://github.com/nigel-upstart/disk-archive/issues/47).
@@ -245,6 +245,15 @@ copy of the committed candidate under the production policy and assert exit 1 fo
 - confirmed same-CPU time and RSS regressions.
 
 They also assert exit 0 for advisory noise and for cross-CPU time.
+
+Correction ([#57](https://github.com/nigel-upstart/disk-archive/issues/57), 2026-12-02):
+the replay above was recorded with `redaction.Ir` at +1% and `peak_rss_bytes` at +5%.
+Before #54 merged, the owner restored the earlier `bench/policy.toml` values of 2% and
+10%, and the summary above now uses them. The replay was not re-run at these values.
+Looser thresholds cannot turn a passing pair into a failing one, so the unchanged-source
+rows still hold. The `3a06b31` real-change control still exits 1 on `bytes_uploaded` and
+the `redaction.*` counters, which moved by far more than 2%. At +10%, the ~6% higher RSS
+in two of those runs no longer requests a `peak_rss_bytes` confirmation.
 
 ## Issue 7 acceptance
 
