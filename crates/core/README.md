@@ -68,9 +68,10 @@ strings containing escaped multiline keys retain their surrounding record bytes.
 For valid JSON records, env assignments are matched inside decoded strings and only the
 mapped value bytes are replaced. Escaped quotes, encoded whitespace and Unicode escapes do
 not expose JSON delimiters or unrelated text to the plain-text regex. The rest of the record
-keeps its original byte spelling. Ambiguous quoted values and assignments in member names
-fail closed with `JsonBoundary`, as does any rewrite that would invalidate or drop a valid
-record. Other lines retain legacy byte semantics. The replacement count and final-guard
+keeps its original byte spelling. Adjacent quoted and bare fragments and escaped spaces
+belong to the same value. Ambiguous quotes or escapes (including a dangling backslash or
+escaped line break) and assignments in member names fail closed with `JsonBoundary`, as
+does any rewrite that would invalidate or drop a valid record. Other lines retain legacy byte semantics. The replacement count and final-guard
 line-drop count are reported separately. Binary input, CRLF and an unterminated final line
 are supported.
 

@@ -92,28 +92,38 @@ fn may_contain_assignment(bytes: &[u8]) -> bool {
     bytes.contains(&b'=') || bytes.windows(2).any(|w| w == b"\\u")
 }
 
-fn value_len(value: &[u8]) -> Result<usize, RedactError> {
-    let Some((&first, rest)) = value.split_first() else {
-        return Ok(0);
-    };
-    if !matches!(first, b'\'' | b'"') {
-        return Ok(value
-            .iter()
-            .take_while(|&&b| !b" \t\r\n\x0b\x0c\"'".contains(&b))
-            .count());
+// A value may mix adjacent bare and quoted fragments. Only unquoted,
+// unescaped whitespace ends it. This is not a shell parser: ambiguous
+// quote/escape boundaries block rather than emitting a partial replacement.
+fn value_len(mut value: &[u8]) -> Result<usize, RedactError> {
+    let total = value.len();
+    while let Some((&byte, rest)) = value.split_first() {
+        value = match byte {
+            b'\'' | b'"' => rest
+                .get(quoted_len(byte, rest)?..)
+                .ok_or(RedactError::JsonBoundary)?,
+            b'\\' => match rest.split_first() {
+                Some((&next, tail)) if !matches!(next, b'\n' | b'\r') => tail,
+                _ => return Err(RedactError::JsonBoundary),
+            },
+            b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c => break,
+            _ => rest,
+        };
     }
+    Ok(total - value.len())
+}
+
+fn quoted_len(quote: u8, body: &[u8]) -> Result<usize, RedactError> {
     let mut escaped = false;
-    for (i, &byte) in rest.iter().take(4097).enumerate() {
+    for (i, &byte) in body.iter().take(4097).enumerate() {
         if matches!(byte, b'\n' | b'\r') {
             break;
         }
-        if !escaped && byte == first {
-            return Ok(i + 2);
+        if !escaped && byte == quote {
+            return Ok(i + 1);
         }
-        escaped = !escaped && first == b'"' && byte == b'\\';
+        escaped = !escaped && quote == b'"' && byte == b'\\';
     }
-    // Unlike the plain-text legacy path, a visibly quoted but ambiguous or
-    // overlong assignment in JSON blocks rather than redacting part of a value.
     Err(RedactError::JsonBoundary)
 }
 

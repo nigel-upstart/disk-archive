@@ -26,8 +26,28 @@ fn env_redaction_preserves_raw_json_outside_values() -> TestResult {
             1,
         ),
         (
-            r#"{"message":"\"APP_TOKEN=value\" stays quoted, APP_SECRET= and AUTH=", "other":"intact"}"#,
-            r#"{"message":"\"APP_TOKEN=[REDACTED]\" stays quoted, APP_SECRET= and AUTH=", "other":"intact"}"#,
+            r#"{"message":"APP_TOKEN=value stays, APP_SECRET= and AUTH=", "other":"intact"}"#,
+            r#"{"message":"APP_TOKEN=[REDACTED] stays, APP_SECRET= and AUTH=", "other":"intact"}"#,
+            1,
+        ),
+        (
+            r#"{"log":"AUTH=\"\"dummy run"}"#,
+            r#"{"log":"AUTH=[REDACTED] run"}"#,
+            1,
+        ),
+        (
+            r#"{"log":"AUTH=start'example value'\"more\"end\tkeep APP_TOKEN=other"}"#,
+            r#"{"log":"AUTH=[REDACTED]\tkeep APP_TOKEN=[REDACTED]"}"#,
+            2,
+        ),
+        (
+            r#"{"log":"AUTH=start\\\u0020dummy\\\tmore run"}"#,
+            r#"{"log":"AUTH=[REDACTED] run"}"#,
+            1,
+        ),
+        (
+            r#"{"log":"AUTH=one\\\"two\\'three\\\\ keep"}"#,
+            r#"{"log":"AUTH=[REDACTED] keep"}"#,
             1,
         ),
     ] {
@@ -62,6 +82,10 @@ fn ambiguous_env_boundary_or_member_name_fails_closed() -> TestResult {
     for input in [
         r#"{"log":"API_TOKEN=\"no closing quote", "keep":true}"#,
         r#"{"log":"API_TOKEN=\"first\nsecond\" tail"}"#,
+        r#"{"log":"\"API_TOKEN=example\" stays quoted"}"#,
+        r#"{"log":"AUTH=word\"no close"}"#,
+        r#"{"log":"AUTH=word\\"}"#,
+        r#"{"log":"AUTH=word\\\nnext"}"#,
         r#"{"API_TOKEN=example":1,"API_TOKEN=[REDACTED]":2}"#,
         &overlong,
     ] {
