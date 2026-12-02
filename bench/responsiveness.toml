@@ -21,10 +21,10 @@ samples = 3
 
 [memory]
 # Explicit byte budgets (logical bytes, not RSS). Peaks must not exceed them.
-spool_disk_budget_bytes = 67_108_864      # UploadPreparer disk_budget: queued + in-flight spools
-store_in_flight_bytes = 33_554_432        # SdkStore transfer-manager memory budget
+spool_disk_budget_bytes = 67_108_864 # UploadPreparer disk_budget: queued + in-flight spools
+store_in_flight_bytes = 33_554_432   # SdkStore transfer-manager memory budget
 # Logical snapshot/rewrite/spool bytes: spool budget + one snapshot and one rewrite per CPU job.
-temp_bytes_budget = 100_663_296           # 64 MiB + 2 jobs * 2 * 8 MiB max_file_bytes
+temp_bytes_budget = 100_663_296 # 64 MiB + 2 jobs * 2 * 8 MiB max_file_bytes
 # Pipeline queues must be observed full: peak live items == 4 * (workers + queue) + 1.
 require_full_queues = true
 # Process peak RSS is reported separately and is not an acceptance limit.
