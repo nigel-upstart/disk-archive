@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use crate::Error;
+use crate::{BlockReason, Error};
 
 /// Why a retention event was counted. These are outcome classes, not root-cause diagnoses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -14,8 +14,10 @@ pub enum RetentionReason {
     OutsideRoots,
     /// A selected generation collided with immutable Deleted history.
     NamespaceConflict,
-    /// Local scanning, redaction or output verification failed closed.
+    /// Local scanning, redaction or output verification failed closed without a specific reason.
     Blocked,
+    /// Pre-upload block with a more specific, value-free reason.
+    BlockedAt(BlockReason),
     /// Source eligibility, safety or identity checks no longer passed.
     SourceChanged,
     /// A processing or storage resource limit was reached.
@@ -36,6 +38,7 @@ impl From<Error> for RetentionReason {
     fn from(error: Error) -> Self {
         match error {
             Error::Blocked => Self::Blocked,
+            Error::BlockedAt(reason) => Self::BlockedAt(reason),
             Error::SourceChanged => Self::SourceChanged,
             Error::Budget => Self::Budget,
             Error::Io => Self::Io,
@@ -54,6 +57,11 @@ impl RetentionReason {
             Self::OutsideRoots => "outside_roots",
             Self::NamespaceConflict => "namespace_conflict",
             Self::Blocked => "blocked",
+            Self::BlockedAt(BlockReason::UnsupportedEncoding) => "unsupported_encoding",
+            Self::BlockedAt(BlockReason::ScanBounds) => "scan_bounds",
+            Self::BlockedAt(BlockReason::ScanIncomplete) => "scan_incomplete",
+            Self::BlockedAt(BlockReason::RedactionFailed) => "redaction_failed",
+            Self::BlockedAt(BlockReason::VerificationFailed) => "verification_failed",
             Self::SourceChanged => "source_changed",
             Self::Budget => "budget",
             Self::Io => "io",

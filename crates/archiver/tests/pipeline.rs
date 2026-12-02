@@ -13,7 +13,7 @@ use std::sync::{
 use std::time::{Duration, UNIX_EPOCH};
 
 use disk_archive::{
-    Error,
+    BlockReason, Error,
     blocking::BlockingPool,
     cli::write_report,
     pipeline::{self, Options, RetentionReason, Services},
@@ -773,9 +773,81 @@ async fn mixed_retention_reports_only_static_reasons_without_changing_stdout()
     write_report(&report, &mut stdout, &mut stderr)?;
     assert_eq!(stdout, b"deleted=1 retained=4 namespace_conflicts=0\n");
     // Exact comparison also rejects accidental paths, contents and extra diagnostic fields.
-    assert_eq!(stderr, b"retention: discovery=1 blocked=1 budget=2\n");
+    assert_eq!(
+        stderr,
+        b"retention: discovery=1 redaction_failed=1 budget=2\n"
+    );
     // A supplemental diagnostic sink that cannot accept writes must not fail the run.
     write_report(&report, std::io::sink(), &mut [] as &mut [u8])?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn incomplete_scan_and_plan_rejection_keep_their_distinct_block_reasons()
+-> Result<(), Box<dyn std::error::Error>> {
+    struct Partial;
+    impl ScanEngine for Partial {
+        fn scan(
+            &self,
+            _input: &mut dyn Read,
+            _consume: &mut dyn FnMut(Finding<'_>) -> Result<(), Error>,
+        ) -> Result<ScanReport, Error> {
+            Ok(ScanReport {
+                bytes: 0,
+                findings: 0,
+            })
+        }
+    }
+    struct InvalidLabel;
+    impl ScanEngine for InvalidLabel {
+        fn scan(
+            &self,
+            input: &mut dyn Read,
+            consume: &mut dyn FnMut(Finding<'_>) -> Result<(), Error>,
+        ) -> Result<ScanReport, Error> {
+            // Model a scanner returning a generic error when its consumer rejects a finding.
+            SyntheticScanner
+                .scan(input, &mut |finding| {
+                    consume(Finding {
+                        label: "invalid label",
+                        ..finding
+                    })
+                })
+                .map_err(|_| Error::Blocked)
+        }
+    }
+    let cases: [(Arc<dyn ScanEngine>, BlockReason); 2] = [
+        (Arc::new(Partial), BlockReason::ScanIncomplete),
+        (Arc::new(InvalidLabel), BlockReason::RedactionFailed),
+    ];
+    for (scanner, reason) in cases {
+        let fixture = Fixture::new(1)?;
+        let store = Arc::new(fixture.store());
+        let services = fixture.services(store.clone(), scanner)?;
+        let report = pipeline::run(
+            Arc::new(fixture.config()?),
+            options(),
+            services,
+            CancellationToken::new(),
+        )
+        .await?;
+        assert_eq!(report.deleted, 0);
+        assert_eq!(report.retained, 1);
+        assert_eq!(
+            report.retention.count(RetentionReason::BlockedAt(reason)),
+            1
+        );
+        assert_eq!(store.started.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.remaining()?, 1);
+        let database = fixture.work.join("state.sqlite");
+        let rows = BlockingPool::new(1)?
+            .run(&CancellationToken::new(), move || read_rows(database))
+            .await?;
+        assert_eq!(rows.len(), 1);
+        assert!(rows.iter().all(
+            |row| row.status == disk_archive::state::Status::Blocked && row.expected.is_none()
+        ));
+    }
     Ok(())
 }
 
@@ -922,6 +994,12 @@ async fn whole_output_gets_one_line_drop_fallback_then_blocks()
         assert_eq!(scanner.calls.load(Ordering::SeqCst), 3);
         assert_eq!(report.deleted, usize::from(!remain_after_fallback));
         assert_eq!(report.retained, usize::from(remain_after_fallback));
+        assert_eq!(
+            report
+                .retention
+                .count(RetentionReason::BlockedAt(BlockReason::VerificationFailed)),
+            usize::from(remain_after_fallback)
+        );
         assert_eq!(
             store.puts.load(Ordering::SeqCst),
             usize::from(!remain_after_fallback)

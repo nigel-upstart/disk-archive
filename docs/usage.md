@@ -142,7 +142,7 @@ this CLI does not advertise a `--cross-check` option.
 
 Observe `deleted`, `retained` and `namespace_conflicts` on stdout, not just the exit status.
 The stdout line is unchanged. When a mutable run completes with retentions, the CLI also writes
-one best-effort line to stderr, for example `retention: blocked=2 budget=1`. Only nonzero
+one best-effort line to stderr, for example `retention: unsupported_encoding=2 scan_bounds=1`. Only nonzero
 counts are shown. The counts sum to `retained`; `namespace_conflict` is part of that total,
 not an additional retention. The counts describe retention events (including outstanding intents
 and inaccessible entries or subtrees), not a census of unique files. Dry-run, cancellation and
@@ -153,7 +153,12 @@ run-level errors produce no retention breakdown.
 | `discovery` | Traversal, metadata or key encoding prevented admission. |
 | `outside_roots` | An outstanding upload intent is outside the configured roots. |
 | `namespace_conflict` | A selected generation collided with a write-once key's Deleted history. |
-| `blocked` | Local scanning, redaction or output verification failed closed. This does not establish a particular cause, such as unsupported encoding. |
+| `unsupported_encoding` | The native scanner explicitly rejected an encoding it could not safely handle for redaction. This does not identify the encoding or disclose whether a particular secret was present. |
+| `scan_bounds` | A scan hit a resource limit such as a line, match or finding bound. |
+| `scan_incomplete` | A read/engine failure, missing EOF, mismatched counts or ignored callback rejection prevented a complete scan. |
+| `redaction_failed` | Building a redaction plan or applying the rewrite (including the fallback) failed. |
+| `verification_failed` | Local post-rewrite verification failed without a more specific scan reason, or the fallback could not establish a clean output. This is not remote verification. |
+| `blocked` | Another local scan failure blocked the file without a more specific reason. |
 | `source_changed` | Source safety, eligibility or identity could not be confirmed. |
 | `budget` | The candidate operation reported a resource limit. |
 | `io` | Local filesystem I/O failed. |
@@ -161,7 +166,10 @@ run-level errors produce no retention breakdown.
 | `store` | Another storage error occurred during preparation, upload or remote verification. |
 | `other` | Another candidate error prevented completion. |
 
-The breakdown contains no paths, finding values, credentials, SDK diagnostics or state records.
+Specific scan reasons can occur in the initial or verification scan. Each retained event is counted
+once; these more specific outcomes still use the existing Blocked state and do not add to a generic
+`blocked` count. The breakdown contains no paths, finding values, credentials, SDK diagnostics or
+state records.
 Use [recovery](migration-recovery.md) for cancellation, conflicts and retained files.
 The 51 synchronous production-source obligations carry Verus proof claims; the async application
 and its filesystem, SDK and privacy adapters are tested/reviewed code, not a whole-application theorem.

@@ -875,7 +875,7 @@ impl Context {
     }
 
     async fn fail(&self, mut row: Row, error: Error) -> Result<(), Error> {
-        row.status = if error == Error::Blocked {
+        row.status = if matches!(error, Error::Blocked | Error::BlockedAt(_)) {
             Status::Blocked
         } else {
             Status::Error

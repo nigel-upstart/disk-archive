@@ -6,7 +6,9 @@
 
 use std::io::Read;
 
-use crate::Error;
+use disk_archive_scanner::ScanError;
+
+use crate::{BlockReason, Error};
 
 /// Borrowed finding; never Debug, Clone or serializable. Consumers must not log raw values.
 pub struct Finding<'a> {
@@ -57,9 +59,20 @@ impl ScanEngine for disk_archive_scanner::Scanner {
                 line: finding.line(),
                 raw: finding.raw(),
             })
-            .map_err(|_| disk_archive_scanner::ScanError::Budget)
+            .map_err(|_| ScanError::Consumer)
         })
-        .map_err(|_| Error::Blocked)?;
+        .map_err(|error| match error {
+            ScanError::UnsupportedEncoding => Error::BlockedAt(BlockReason::UnsupportedEncoding),
+            ScanError::Budget | ScanError::LineTooLarge | ScanError::MatchTooLarge => {
+                Error::BlockedAt(BlockReason::ScanBounds)
+            }
+            ScanError::Read | ScanError::Engine => Error::BlockedAt(BlockReason::ScanIncomplete),
+            ScanError::UnsupportedRules
+            | ScanError::RuleTooLarge
+            | ScanError::GuardCompile
+            | ScanError::UnsupportedInput
+            | ScanError::Consumer => Error::Blocked,
+        })?;
         Ok(ScanReport {
             bytes: report.bytes,
             findings: report.findings,
@@ -82,15 +95,25 @@ pub fn scan(
         eof: false,
     };
     let mut findings = 0_u64;
-    let mut poisoned = false;
-    let report = engine.scan(&mut reader, &mut |finding| {
-        findings = findings.checked_add(1).ok_or(Error::Budget)?;
-        let result = consume(finding);
-        poisoned |= result.is_err();
+    let mut rejected = None;
+    let scanned = engine.scan(&mut reader, &mut |finding| {
+        let result = (|| {
+            findings = findings.checked_add(1).ok_or(Error::Budget)?;
+            consume(finding)
+        })();
+        if let Err(error) = result {
+            rejected.get_or_insert(error);
+        }
         result
-    })?;
-    if poisoned || !reader.eof || report.bytes != reader.bytes || report.findings != findings {
-        return Err(Error::Blocked);
+    });
+    let report = match (scanned, rejected) {
+        // Preserve the consumer's known failure instead of misclassifying it as a scanner limit.
+        (Err(_), Some(error)) => return Err(error),
+        (Ok(_), Some(_)) => return Err(Error::BlockedAt(BlockReason::ScanIncomplete)),
+        (result, None) => result?,
+    };
+    if !reader.eof || report.bytes != reader.bytes || report.findings != findings {
+        return Err(Error::BlockedAt(BlockReason::ScanIncomplete));
     }
     Ok(report)
 }
