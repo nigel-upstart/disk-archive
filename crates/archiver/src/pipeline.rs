@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::sync::{
-    Arc,
+    Arc, Mutex as SyncMutex,
     atomic::{AtomicUsize, Ordering},
 };
 use std::time::Duration;
@@ -27,6 +27,9 @@ use crate::{
     state::{Row, Status, Writer},
     work::Work,
 };
+
+mod retention;
+pub use retention::{RetentionCounts, RetentionReason};
 
 /// Per-run explicit resource limits. Queue capacity and fixed workers bound every stage.
 #[derive(Clone, Copy)]
@@ -71,6 +74,8 @@ pub struct Report {
     pub deleted: usize,
     /// Retained rows or inaccessible entries/subtrees requiring retry/operator repair; not a file census.
     pub retained: usize,
+    /// Breakdown of `retained` by the static outcome recorded for each event.
+    pub retention: RetentionCounts,
     /// Selected paths refused because their write-once key already has terminal Deleted history.
     pub namespace_conflicts: usize,
     /// Already-absent sources reconciled after fresh remote verification; no unlink was issued.
@@ -85,12 +90,12 @@ pub struct Report {
     pub process_spawns: u64,
 }
 
+#[derive(Default)]
 struct Counts {
     active: AtomicUsize,
     peak: AtomicUsize,
     deleted: AtomicUsize,
-    retained: AtomicUsize,
-    conflicts: AtomicUsize,
+    retention: SyncMutex<RetentionCounts>,
     reconciled: AtomicUsize,
     live: AtomicUsize,
     peak_live: AtomicUsize,
@@ -102,24 +107,27 @@ impl Counts {
         Active(self.clone())
     }
 
-    fn retain(&self, count: usize) -> Result<(), Error> {
-        self.retained
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_add(count))
-            .map(|_| ())
-            .map_err(|_| Error::Budget)
+    fn retain(&self, reason: RetentionReason, count: usize) -> Result<(), Error> {
+        self.retention
+            .lock()
+            .map_err(|_| Error::Worker)?
+            .record(reason, count)
     }
 
-    fn report(&self, cancelled: bool, process_spawns: u64) -> Report {
-        Report {
+    fn report(&self, cancelled: bool, process_spawns: u64) -> Result<Report, Error> {
+        // All workers and blocking jobs have drained; derive both legacy totals from the buckets.
+        let retention = std::mem::take(&mut *self.retention.lock().map_err(|_| Error::Worker)?);
+        Ok(Report {
             deleted: self.deleted.load(Ordering::SeqCst),
-            retained: self.retained.load(Ordering::SeqCst),
-            namespace_conflicts: self.conflicts.load(Ordering::SeqCst),
+            retained: retention.total()?,
+            namespace_conflicts: retention.count(RetentionReason::NamespaceConflict),
+            retention,
             reconciled_absent: self.reconciled.load(Ordering::SeqCst),
             peak_active_stages: self.peak.load(Ordering::SeqCst),
             peak_live_items: self.peak_live.load(Ordering::SeqCst),
             cancelled,
             process_spawns,
-        }
+        })
     }
 }
 /// A candidate lease survives queue transfers, waiter drops and real blocking jobs.
@@ -317,16 +325,7 @@ async fn run_owned(
         Duration::from_millis(50),
     )
     .await?;
-    let counts = Arc::new(Counts {
-        active: AtomicUsize::new(0),
-        peak: AtomicUsize::new(0),
-        deleted: AtomicUsize::new(0),
-        retained: AtomicUsize::new(0),
-        conflicts: AtomicUsize::new(0),
-        reconciled: AtomicUsize::new(0),
-        live: AtomicUsize::new(0),
-        peak_live: AtomicUsize::new(0),
-    });
+    let counts = Arc::new(Counts::default());
     let context = Arc::new(Context {
         config,
         options,
@@ -387,7 +386,7 @@ async fn run_owned(
         .snapshot()
         .map_err(|_| Error::Worker)?
         .process_spawns;
-    Ok(counts.report(cancel.is_cancelled(), process_spawns))
+    counts.report(cancel.is_cancelled(), process_spawns)
 }
 
 fn channel<T>(capacity: usize) -> (mpsc::Sender<T>, Receiver<T>) {
@@ -453,7 +452,9 @@ async fn stages(context: Arc<Context>, roots: Vec<Arc<Root>>) -> Result<(), Erro
                     },
                 )
             })?;
-            discovery_context.counts.retain(walked.retained)?;
+            discovery_context
+                .counts
+                .retain(RetentionReason::Discovery, walked.retained)?;
             Ok(())
         })
         .await;
@@ -493,7 +494,7 @@ async fn reconcile_absent(context: &Context, roots: &[Arc<Root>]) -> Result<(), 
         let Some(root) = roots.iter().find(|root| path.starts_with(&root.path)) else {
             // An unselected namespace never authorizes work on this durable intent.
             // Retain its exact history without blocking unrelated configured roots.
-            context.counts.retain(1)?;
+            context.counts.retain(RetentionReason::OutsideRoots, 1)?;
             continue;
         };
         let relative = path
@@ -570,8 +571,8 @@ async fn scan_worker(
         if previous.is_some_and(|old| old.status == Status::Deleted) {
             // Deleted is immutable historical bookkeeping, not a retry state. A newly appearing
             // generation needs an operator-selected disjoint namespace; never erase the tombstone.
-            context.counts.retain(1)?;
-            context.counts.conflicts.fetch_add(1, Ordering::SeqCst);
+            let reason = RetentionReason::NamespaceConflict;
+            context.counts.retain(reason, 1)?;
             continue;
         }
         if previous.is_some_and(|old| old.path != row.path) {
@@ -880,7 +881,7 @@ impl Context {
             Status::Error
         };
         self.writer.update(row).await?;
-        self.counts.retain(1)
+        self.counts.retain(error.into(), 1)
     }
 }
 

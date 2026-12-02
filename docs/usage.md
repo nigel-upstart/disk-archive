@@ -140,8 +140,29 @@ The native scanner is in-process and does no credential validation. Optional
 TruffleHog comparison is a separate cross-check, never the production hot path or ground truth;
 this CLI does not advertise a `--cross-check` option.
 
-Observe `deleted`, `retained` and `namespace_conflicts`, not just the exit status. Keep reports
-value-free. Use [recovery](migration-recovery.md) for cancellation, conflicts and retained files.
+Observe `deleted`, `retained` and `namespace_conflicts` on stdout, not just the exit status.
+The stdout line is unchanged. When a mutable run completes with retentions, the CLI also writes
+one best-effort line to stderr, for example `retention: blocked=2 budget=1`. Only nonzero
+counts are shown. The counts sum to `retained`; `namespace_conflict` is part of that total,
+not an additional retention. The counts describe retention events (including outstanding intents
+and inaccessible entries or subtrees), not a census of unique files. Dry-run, cancellation and
+run-level errors produce no retention breakdown.
+
+| Category | What was observed |
+| --- | --- |
+| `discovery` | Traversal, metadata or key encoding prevented admission. |
+| `outside_roots` | An outstanding upload intent is outside the configured roots. |
+| `namespace_conflict` | A selected generation collided with a write-once key's Deleted history. |
+| `blocked` | Local scanning, redaction or output verification failed closed. This does not establish a particular cause, such as unsupported encoding. |
+| `source_changed` | Source safety, eligibility or identity could not be confirmed. |
+| `budget` | The candidate operation reported a resource limit. |
+| `io` | Local filesystem I/O failed. |
+| `credentials` | Storage could not resolve credentials for a candidate operation. |
+| `store` | Another storage error occurred during preparation, upload or remote verification. |
+| `other` | Another candidate error prevented completion. |
+
+The breakdown contains no paths, finding values, credentials, SDK diagnostics or state records.
+Use [recovery](migration-recovery.md) for cancellation, conflicts and retained files.
 The 51 synchronous production-source obligations carry Verus proof claims; the async application
 and its filesystem, SDK and privacy adapters are tested/reviewed code, not a whole-application theorem.
 

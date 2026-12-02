@@ -1,9 +1,10 @@
-//! Strict argument parsing; no credential providers or mutable resources are initialized here.
+//! Strict argument parsing and value-free output; no mutable resources are initialized here.
 
 use std::ffi::OsString;
+use std::io::Write;
 use std::path::PathBuf;
 
-use crate::Error;
+use crate::{Error, pipeline::Report};
 
 /// Shell options separate from core's read-only dotenv configuration.
 #[derive(Default)]
@@ -117,6 +118,33 @@ fn number(value: Option<OsString>, min: usize, max: usize) -> Result<usize, Erro
         return Err(Error::Configuration);
     }
     Ok(number)
+}
+
+/// Write the unchanged stdout summary and, when nonempty, a best-effort stderr breakdown.
+/// Dry-run uses a separate metadata-only summary.
+///
+/// # Errors
+/// A cancelled report emits neither summary nor breakdown and returns [`Error::Cancelled`].
+/// A failed summary write returns [`Error::Io`].
+pub fn write_report(
+    report: &Report,
+    mut summary: impl Write,
+    mut diagnostics: impl Write,
+) -> Result<(), Error> {
+    if report.cancelled {
+        return Err(Error::Cancelled);
+    }
+    writeln!(
+        summary,
+        "deleted={} retained={} namespace_conflicts={}",
+        report.deleted, report.retained, report.namespace_conflicts
+    )
+    .map_err(|_| Error::Io)?;
+    if report.retained != 0 {
+        // Supplemental diagnostics must not change a completed run's exit status.
+        let _ = writeln!(diagnostics, "retention: {}", report.retention);
+    }
+    Ok(())
 }
 
 /// Public usage text contains no operational configuration or default destination.
