@@ -586,7 +586,7 @@ fn receipt(
     })
 }
 
-async fn collect(corpus: &Path, binary_sha256: String, telemetry: Telemetry) -> Result<Receipt> {
+async fn collect(corpus: &Path, binary_sha256: String, telemetry: &Telemetry) -> Result<Receipt> {
     let fixture = fixture(corpus)?;
     let config = Arc::new(configuration(&fixture)?);
     let pool = BlockingPool::new(2).map_err(|_| ())?;
@@ -599,10 +599,10 @@ async fn collect(corpus: &Path, binary_sha256: String, telemetry: Telemetry) -> 
         .map_err(|_| ())?,
     );
     let catalog_init_seconds = start.elapsed().as_secs_f64();
-    let mock = side(&telemetry, MockS3::start()).await?.map_err(|_| ())?;
+    let mock = side(telemetry, MockS3::start()).await?.map_err(|_| ())?;
     let endpoint = mock.endpoint().to_owned();
     let delay = telemetry.delay();
-    let proxy = side(&telemetry, async move {
+    let proxy = side(telemetry, async move {
         MeasuringProxy::start_delayed(&endpoint, delay).await
     })
     .await?
@@ -664,10 +664,10 @@ async fn collect(corpus: &Path, binary_sha256: String, telemetry: Telemetry) -> 
     let mut keys = verify_sources(&fixture, &config, &mock, &scanner, &rows, &mut bindings).await?;
     verify_manifests(&mock, &rows, &mut keys, &mut bindings).await?;
     check(mock.source_put_attempts() == 89)?;
-    let stats = side(&telemetry, async move { proxy.finish(&bindings).await })
+    let stats = side(telemetry, async move { proxy.finish(&bindings).await })
         .await?
         .map_err(|_| ())?;
-    side(&telemetry, mock.shutdown()).await?.map_err(|_| ())?;
+    side(telemetry, mock.shutdown()).await?.map_err(|_| ())?;
     receipt(
         binary_sha256,
         stats,
@@ -747,7 +747,10 @@ fn run() -> Result<()> {
         delay: Duration::ZERO,
     };
     let runtime = builder.build().map_err(|_| ())?;
-    let receipt = runtime.block_on(collect(&corpus, digest, telemetry))?;
+    let receipt = runtime.block_on(collect(&corpus, digest, &telemetry))?;
+    // The mock runtime inside `telemetry` must drop outside any async context.
+    drop(runtime);
+    drop(telemetry);
     let data = serde_json::to_vec(&receipt).map_err(|_| ())?;
     let mut file = OpenOptions::new()
         .create_new(true)
