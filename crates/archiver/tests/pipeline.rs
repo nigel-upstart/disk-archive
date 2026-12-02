@@ -180,6 +180,97 @@ async fn ambiguous_pem_retains_original_without_rewrite_upload_or_unlink()
     Ok(())
 }
 
+#[tokio::test]
+async fn escape_splitting_replacement_in_another_record_retains_original()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::MetadataExt as _;
+    // Only the keyed record is detected; value-based replacement would split
+    // the other record's `\u006d` escape. Redaction must block the file.
+    for input in [
+        concat!(
+            r#"{"hidden":"key=demo_abcd1234efgh%35%36%37%38"}"#,
+            "\n",
+            r#"{"other":"\u006demo_abcd1234efgh%35%36%37%38"}"#,
+            "\n",
+        ),
+        concat!(
+            r#"{"other":"\u006demo_abcd1234efgh%35%36%37%38"}"#,
+            "\n",
+            r#"{"hidden":"key=demo_abcd1234efgh%35%36%37%38"}"#,
+            "\n",
+        ),
+    ] {
+        let fixture = Fixture::new(1)?;
+        let path = fixture.root.join("0.jsonl");
+        tokio::fs::write(&path, input).await?;
+        let before = tokio::fs::metadata(&path).await?;
+        let store = Arc::new(fixture.store());
+        let services = fixture.services(store.clone(), Arc::new(KeyedSpellingScanner))?;
+        let report = pipeline::run(
+            Arc::new(fixture.config()?),
+            options(),
+            services,
+            CancellationToken::new(),
+        )
+        .await?;
+        assert_eq!(report.retained, 1);
+        assert_eq!(report.deleted, 0);
+        assert_eq!(store.started.load(Ordering::SeqCst), 0);
+        assert_eq!(store.puts.load(Ordering::SeqCst), 0);
+        let after = tokio::fs::metadata(&path).await?;
+        assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+        assert!(tokio::fs::read(&path).await?.eq(input.as_bytes()));
+        let pool = BlockingPool::new(1)?;
+        let database = fixture.work.join("state.sqlite");
+        let rows = pool
+            .run(&CancellationToken::new(), move || read_rows(database))
+            .await?;
+        assert_eq!(rows.len(), 1);
+        assert!(
+            rows.iter()
+                .all(|row| row.status == disk_archive::state::Status::Blocked)
+        );
+    }
+    Ok(())
+}
+
+/// Reports a mapped source spelling only where a synthetic context keyword appears.
+struct KeyedSpellingScanner;
+impl ScanEngine for KeyedSpellingScanner {
+    fn scan(
+        &self,
+        input: &mut dyn Read,
+        consume: &mut dyn FnMut(Finding<'_>) -> Result<(), Error>,
+    ) -> Result<ScanReport, Error> {
+        let mut bytes = Vec::new();
+        input
+            .take(65_537)
+            .read_to_end(&mut bytes)
+            .map_err(|_| Error::Blocked)?;
+        if bytes.len() > 65_536 {
+            return Err(Error::Budget);
+        }
+        let text = std::str::from_utf8(&bytes).map_err(|_| Error::Blocked)?;
+        let spelling = "demo_abcd1234efgh%35%36%37%38";
+        let mut findings = 0;
+        for (index, line) in text.lines().enumerate() {
+            if line.contains(&format!("key={spelling}")) {
+                consume(Finding {
+                    rule_id: "synthetic.rule",
+                    label: "synthetic-rule",
+                    line: u64::try_from(index + 1).map_err(|_| Error::Budget)?,
+                    raw: spelling,
+                })?;
+                findings += 1;
+            }
+        }
+        Ok(ScanReport {
+            bytes: u64::try_from(bytes.len()).map_err(|_| Error::Budget)?,
+            findings,
+        })
+    }
+}
+
 struct SyntheticScanner;
 impl ScanEngine for SyntheticScanner {
     fn scan(

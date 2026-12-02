@@ -475,6 +475,12 @@ impl Scanner {
                 };
                 let range = origin.original(secret.range());
                 if let Some(range) = origin.encoded(secret.range()) {
+                    // As for raw matches, a decoded full match touching a carrier
+                    // edge may rely on a fabricated `^`/`\A`/boundary there.
+                    let full = captures.get(0).ok_or(ScanError::Engine)?;
+                    if full.start() == 0 || full.end() >= bytes.len() {
+                        return Ok(true);
+                    }
                     let raw = origin.source.get(range.clone()).ok_or(ScanError::Engine)?;
                     // The existing literal kernel needs >=6 scalars and works
                     // per physical line. Never send decoded values or fragments
@@ -500,6 +506,11 @@ impl Scanner {
                         )
                         .ok_or(ScanError::Budget)?;
                     line_cursor = range.start;
+                    // Several decode branches can map the same rule to the same
+                    // source span. Report it once; later matches are still checked.
+                    if !origin.first_emission(index, range.clone()) {
+                        continue;
+                    }
                     consume(Finding {
                         rule_id: rule.id(),
                         redaction_label: self.labels.get(index).ok_or(ScanError::Engine)?,

@@ -833,12 +833,16 @@ fn redact_or_block(
         Ok(_) => {}
     }
     let mut output = zeroize::Zeroizing::new(Vec::new());
-    builder
+    match builder
         .finish([])
         .map_err(|_| "plan finish")?
         .redact(input, &mut *output)
-        .map_err(|_| "redact")?;
-    Ok(Some(output))
+    {
+        // The archiver maps every redaction error to a blocked file.
+        Err(disk_archive_core::redaction::RedactError::EscapeBoundary) => Ok(None),
+        Err(_) => Err("redact".into()),
+        Ok(_) => Ok(Some(output)),
+    }
 }
 
 /// Every backslash must begin a complete JSON escape atom.
@@ -909,6 +913,45 @@ fn escape_spellings_keep_other_records_valid_or_block() -> Result<(), Box<dyn st
         (aligned, r#"{"other":"\\\\\u0064emo_abcd1234efgh5678"}"#),
         (percent, r#"{"other":"\u006demo_abcd1234efgh%35%36%37%38"}"#),
     ];
+    // A context-requiring rule detects only the first record, so the second
+    // cannot rely on its own scan: redaction must not split its escapes.
+    let context = || {
+        RulesDatabase::from_rules(vec![Rule::new(RuleSyntax::new(
+            "fixture.encoding",
+            "Synthetic context",
+            r"key=(demo_[a-z0-9]{16})",
+        ))])
+    };
+    let keyed = [
+        (
+            r#"{"hidden":"key=demo_abcd1234efgh%35%36%37%38"}"#,
+            r#"{"other":"\u006demo_abcd1234efgh%35%36%37%38"}"#,
+        ),
+        (
+            r#"{"hidden":"key=\u0064emo_abcd1234efgh5678"}"#,
+            r#"{"other":"\\\u0064emo_abcd1234efgh5678"}"#,
+        ),
+    ];
+    for chunk in [1, 64 * 1024] {
+        let scanner = Scanner::new(
+            context()?,
+            Limits {
+                chunk_bytes: chunk,
+                ..Limits::default()
+            },
+        )?;
+        for (first, second) in keyed {
+            for input in [
+                format!("{first}\n{second}\n"),
+                format!("{second}\n{first}\n"),
+            ] {
+                assert!(
+                    redact_or_block(&scanner, input.as_bytes())?.is_none(),
+                    "{input}"
+                );
+            }
+        }
+    }
     for chunk in [1, 64 * 1024] {
         let scanner = scanner(chunk)?;
         for (first, second) in cases {
@@ -927,6 +970,42 @@ fn escape_spellings_keep_other_records_valid_or_block() -> Result<(), Box<dyn st
                 }
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn decoded_matches_at_artificial_carrier_edges_block() -> Result<(), Box<dyn std::error::Error>> {
+    // `\A` can match at the second carrier's start only because the carrier
+    // was cut there; in the full input the rule cannot match at all.
+    let db = RulesDatabase::from_rules(vec![Rule::new(RuleSyntax::new(
+        "fixture.anchor",
+        "Synthetic start anchor",
+        r"\Akey=(?P<TOKEN>demo_[a-z0-9]{16})",
+    ))])?;
+    let scanner = Scanner::new(db, Limits::default())?;
+    let input = "header!\nkey=\\u0064emo_abcd1234efgh5678\n";
+    assert_eq!(
+        scanner.scan(input.as_bytes(), |_| Ok(())),
+        Err(ScanError::UnsupportedEncoding)
+    );
+    Ok(())
+}
+
+#[test]
+fn one_source_span_is_reported_once_across_decode_branches()
+-> Result<(), Box<dyn std::error::Error>> {
+    // JSON->percent, percent and percent->JSON all decode the same span.
+    let input = br#"{"a":"%64emo_abcd1234efgh5678","b":"\n"}"#;
+    for chunk in [1, 64 * 1024] {
+        let mut callbacks = 0;
+        let summary = scanner(chunk)?.scan(input.as_slice(), |finding| {
+            assert_eq!(finding.raw(), "%64emo_abcd1234efgh5678");
+            callbacks += 1;
+            Ok(())
+        })?;
+        assert_eq!(callbacks, 1);
+        assert_eq!(summary.findings, 1);
     }
     Ok(())
 }

@@ -12,6 +12,7 @@ use disk_archive_verified::needles;
 use regex::bytes::Regex;
 use zeroize::Zeroizing;
 
+mod escapes;
 mod pem;
 static ENV: LazyLock<Result<Regex, RedactError>> = LazyLock::new(|| {
     Regex::new(r#"(?-u)((?:[A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIALS|AUTH)[A-Z0-9_]*)=)("[^"\n]{0,4096}"|'[^'\n]{0,4096}'|[^\s"']+)"#).map_err(|_| RedactError::Invalid)
@@ -65,6 +66,8 @@ pub enum RedactError {
     Invalid,
     /// Ambiguous, mismatched, overlapping, or unterminated PEM boundaries.
     PemBoundary,
+    /// An escape-bearing needle occurrence would split a JSON or percent escape.
+    EscapeBoundary,
     /// Read failed; partial output must be discarded.
     Read,
     /// Write failed; partial output must be discarded.
@@ -200,6 +203,7 @@ impl PlanBuilder {
             .collect();
         let needles =
             needles::NeedleSet::from_findings(&borrowed).map_err(|_| RedactError::Invalid)?;
+        let escapes = escapes::EscapeGuard::new(self.findings.iter().map(|f| f.raw.as_str()));
         Ok(RedactionPlan {
             limits: self.limits,
             // Initial copy + one output rebuild per actual needle. Using the
@@ -213,6 +217,7 @@ impl PlanBuilder {
                         .ok_or(RedactError::Budget)?,
             ),
             needles,
+            escapes,
             drops,
             env: ENV.as_ref().map_err(|e| *e)?,
         })
@@ -224,6 +229,7 @@ pub struct RedactionPlan {
     limits: Limits,
     literal_output_limit: usize,
     needles: needles::NeedleSet,
+    escapes: escapes::EscapeGuard,
     drops: BTreeSet<u64>,
     env: &'static Regex,
 }
@@ -293,6 +299,8 @@ impl RedactionPlan {
     }
 
     fn transform(&self, line: &[u8]) -> Result<(Vec<u8>, u64), RedactError> {
+        // Check original bytes: replacement must not split an escape atom.
+        self.escapes.check(line)?;
         let (line, count) =
             needles::replace_all_bounded(line, &self.needles, self.literal_output_limit)
                 .map_err(|_| RedactError::Budget)?;
