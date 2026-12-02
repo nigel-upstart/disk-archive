@@ -2,7 +2,7 @@
 //!
 //! No high-level `Vec<Finding>` API, credential validators, archives, filesystem
 //! access, logging, or subprocesses are used. Bounded encoded-carrier preflight
-//! blocks confirmed decoded secrets; it never emits unsafe raw-offset findings. Findings borrow a fixed
+//! maps bounded JSON/percent escape spans or blocks confirmed decoded secrets. Findings borrow a fixed
 //! zeroizing window and cannot outlive their callback. Only a successful return
 //! certifies the entire reader was scanned; any error invalidates partial output.
 //! Run this synchronous CPU-bound interface on the application's bounded pool.
@@ -131,13 +131,15 @@ impl Finding<'_> {
         self.line
     }
 
-    /// Absolute byte range of the secret, with exclusive end.
+    /// Absolute source byte range, with exclusive end. For mapped escapes this
+    /// covers the encoded spelling, never offsets into a decoded buffer.
     #[must_use]
     pub fn byte_range(&self) -> Range<u64> {
         self.byte_range.clone()
     }
 
-    /// Borrowed sensitive value, wiped with its owning window after use.
+    /// Borrowed source spelling to redact, wiped with its owning window after use.
+    /// Encoded findings expose only their exactly mapped source bytes.
     #[must_use]
     pub fn raw(&self) -> &str {
         self.raw
@@ -259,8 +261,8 @@ impl Scanner {
 
     /// Scan incrementally. Callbacks finish before more bytes are read.
     ///
-    /// Findings are ordered by rule within each bounded window, not globally by
-    /// byte offset. Repeated calls never deduplicate away verification findings.
+    /// Raw windows and decoded carriers can interleave findings; neither rule
+    /// nor byte order is global. Repeated calls never deduplicate verification findings.
     /// A consumer must enforce its own aggregate raw-value storage budget.
     ///
     /// # Errors
@@ -310,11 +312,22 @@ impl Scanner {
                 .get(old_len..window.used)
                 .ok_or(ScanError::Budget)?;
             state.advance(new_bytes, self.limits)?;
+            let mut encoded = |finding: Finding<'_>| {
+                state.summary.findings = state
+                    .summary
+                    .findings
+                    .checked_add(1)
+                    .ok_or(ScanError::Budget)?;
+                if state.summary.findings > self.limits.findings {
+                    return Err(ScanError::Budget);
+                }
+                consume(finding)
+            };
             if let Some(check) = preflight.as_mut() {
-                check.advance(new_bytes)?;
+                check.advance(new_bytes, &mut encoded)?;
             }
             if eof && let Some(check) = preflight.take() {
-                check.finish()?;
+                check.finish(&mut encoded)?;
             }
             if let Some(stream) = guard_stream.as_mut() {
                 stream.advance(new_bytes)?;
@@ -433,6 +446,8 @@ impl Scanner {
         native: &mut BlockScanner<'_>,
         bytes: &[u8],
         provenance: Option<&encoding::Provenance<'_>>,
+        budget: &mut encoding::Budget,
+        consume: &mut dyn FnMut(Finding<'_>) -> Result<(), ScanError>,
     ) -> Result<bool, ScanError> {
         let selected = self.selected_rules(native, bytes)?;
         for (index, regex) in self.database.anchored_regexes().iter().enumerate() {
@@ -446,6 +461,8 @@ impl Scanner {
                 .ok_or(ScanError::Engine)?;
             let provenance = provenance.filter(|_| boundary_invariant);
             let mut originals = provenance.map(|origin| regex.captures_iter(origin.source));
+            let mut line_cursor = 0;
+            let mut finding_line = provenance.map_or(1, |origin| origin.line);
             for captures in regex.captures_iter(bytes) {
                 let rule = self.database.rules().get(index).ok_or(ScanError::Engine)?;
                 let secret = kingfisher_scanner::primitives::find_secret_capture_with_group(
@@ -456,7 +473,45 @@ impl Scanner {
                 let Some(origin) = provenance else {
                     return Ok(true);
                 };
-                let Some(range) = origin.original(secret.range()) else {
+                let range = origin.original(secret.range());
+                if let Some(range) = origin.encoded(secret.range()) {
+                    let raw = origin.source.get(range.clone()).ok_or(ScanError::Engine)?;
+                    // The existing literal kernel needs >=6 scalars and works
+                    // per physical line. Never send decoded values or fragments
+                    // of Unicode atoms through its source-spelling interface.
+                    if raw.len() < 6
+                        || !raw.iter().all(u8::is_ascii_graphic)
+                        || raw.contains(&b'"')
+                        || std::str::from_utf8(secret.as_bytes()).is_err()
+                        || !origin.aligned_occurrences(raw, budget)?
+                    {
+                        return Ok(true);
+                    }
+                    finding_line = finding_line
+                        .checked_add(
+                            memchr::memchr_iter(
+                                b'\n',
+                                origin
+                                    .source
+                                    .get(line_cursor..range.start)
+                                    .ok_or(ScanError::Engine)?,
+                            )
+                            .count() as u64,
+                        )
+                        .ok_or(ScanError::Budget)?;
+                    line_cursor = range.start;
+                    consume(Finding {
+                        rule_id: rule.id(),
+                        redaction_label: self.labels.get(index).ok_or(ScanError::Engine)?,
+                        line: finding_line,
+                        byte_range: (origin.base + range.start as u64)
+                            ..(origin.base + range.end as u64),
+                        raw: std::str::from_utf8(raw)
+                            .map_err(|_| ScanError::UnsupportedEncoding)?,
+                    })?;
+                    continue;
+                }
+                let Some(range) = range else {
                     return Ok(true);
                 };
                 // Use actual nonoverlapping raw matches, not captures_at: an

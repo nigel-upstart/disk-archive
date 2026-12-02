@@ -1,14 +1,18 @@
-//! Conservative, bounded preflight, not decoded-offset redaction. Only the same
-//! native catalog can confirm a decoded secret. No decoded value leaves this module.
+//! Bounded decoding with exact source provenance for JSON/percent escapes.
+//! Only the native catalog confirms secrets; callbacks borrow source spellings.
 use base64::{
     Engine as _, alphabet,
     engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig},
 };
 use kingfisher_vectorscan::BlockScanner;
 use regex_syntax::hir::{Class, Hir, HirKind};
+use std::{cell::OnceCell, rc::Rc};
+
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::{ScanError, Scanner};
+use crate::{Finding, ScanError, Scanner};
+
+type Consumer<'a> = dyn FnMut(Finding<'_>) -> Result<(), ScanError> + 'a;
 
 const CARRIER_BYTES: usize = 1024 * 1024;
 const DECODE_BYTES: usize = 64 * 1024 * 1024;
@@ -61,50 +65,187 @@ pub(super) fn can_assert_after_lf(hir: &Hir, assertion_follows: bool) -> bool {
 
 struct Run {
     decoded: std::ops::Range<usize>,
-    source: usize,
+    source: std::ops::Range<usize>,
 }
 
-/// Only unchanged, contiguous bytes retain original source offsets.
-/// Opaque decoding never inherits these spans. Metadata contains no values.
+/// Monotone, contiguous source spans. Nonlinear runs are indivisible escape
+/// atoms; their interior byte boundaries cannot be projected. No values stored.
 pub(super) struct Provenance<'a> {
     pub(super) source: &'a [u8],
+    pub(super) base: u64,
+    pub(super) line: u64,
     runs: Vec<Run>,
+    // Root-carrier escape-atom boundaries, shared by every nested projection.
+    boundaries: Rc<OnceCell<Vec<u8>>>,
+}
+
+const JSON_BOUNDARY: u8 = 1;
+const PERCENT_BOUNDARY: u8 = 2;
+
+/// Mark positions that begin an escape atom (or end the carrier) under the
+/// JSON grammar (backslash runs paired left to right) and, separately, under
+/// the percent grammar. Interior bytes of `\uXXXX`, `\X` and `%XX` are unset.
+fn atom_boundaries(source: &[u8]) -> Vec<u8> {
+    let mut marks = vec![0; source.len() + 1];
+    let mut at = 0;
+    while let Some(&byte) = source.get(at) {
+        if let Some(mark) = marks.get_mut(at) {
+            *mark |= JSON_BOUNDARY;
+        }
+        at += if byte != b'\\' {
+            1
+        } else if unicode_unit(source, at).is_some() {
+            match unicode_scalar(source, at) {
+                Ok(Some((_, used))) => used,
+                _ => 6,
+            }
+        } else {
+            2.min(source.len() - at)
+        };
+    }
+    at = 0;
+    while let Some(&byte) = source.get(at) {
+        if let Some(mark) = marks.get_mut(at) {
+            *mark |= PERCENT_BOUNDARY;
+        }
+        let atom = byte == b'%'
+            && source
+                .get(at + 1..at + 3)
+                .is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit));
+        at += if atom { 3 } else { 1 };
+    }
+    if let Some(mark) = marks.last_mut() {
+        *mark |= JSON_BOUNDARY | PERCENT_BOUNDARY;
+    }
+    marks
 }
 
 impl<'a> Provenance<'a> {
     fn identity(source: &'a [u8]) -> Self {
         Self {
             source,
+            base: 0,
+            line: 1,
             runs: vec![Run {
                 decoded: 0..source.len(),
-                source: 0,
+                source: 0..source.len(),
             }],
+            boundaries: Rc::new(OnceCell::new()),
         }
     }
 
+    /// Value-based redaction rewrites every occurrence of a spelling and of its
+    /// JSON-escaped needle form (for ASCII-graphic, quote-free spellings that
+    /// only doubles backslashes). Accept only if every such occurrence in this
+    /// carrier starts and ends on an escape-atom boundary under both grammars,
+    /// so no replacement can split `\\`, `\uXXXX` or `%XX` into invalid text.
+    pub(super) fn aligned_occurrences(
+        &self,
+        spelling: &[u8],
+        budget: &mut Budget,
+    ) -> Result<bool, ScanError> {
+        budget.charge_work(self.source.len().saturating_mul(2))?;
+        let marks = self.boundaries.get_or_init(|| atom_boundaries(self.source));
+        let aligned = |at: usize| {
+            marks
+                .get(at)
+                .is_some_and(|mark| *mark == JSON_BOUNDARY | PERCENT_BOUNDARY)
+        };
+        let mut doubled = Zeroizing::new(Vec::with_capacity(spelling.len() * 2));
+        for &byte in spelling {
+            doubled.push(byte);
+            if byte == b'\\' {
+                doubled.push(byte);
+            }
+        }
+        for form in [spelling, doubled.as_slice()] {
+            let finder = memchr::memmem::Finder::new(form);
+            let mut at = 0;
+            while let Some(found) = self.source.get(at..).and_then(|rest| finder.find(rest)) {
+                let start = at + found;
+                // Overlapping matches each cost a comparison; charge them too.
+                budget.charge_work(form.len())?;
+                if !aligned(start) || !aligned(start + form.len()) {
+                    return Ok(false);
+                }
+                at = start + 1;
+            }
+        }
+        Ok(true)
+    }
+
     pub(super) fn original(&self, range: std::ops::Range<usize>) -> Option<std::ops::Range<usize>> {
+        let (range, changed) = self.map(range)?;
+        (!changed && range.start > 0 && range.end < self.source.len()).then_some(range)
+    }
+
+    pub(super) fn encoded(&self, range: std::ops::Range<usize>) -> Option<std::ops::Range<usize>> {
+        let (range, changed) = self.map(range)?;
+        (changed && range.start > 0 && range.end < self.source.len()).then_some(range)
+    }
+
+    fn map(&self, range: std::ops::Range<usize>) -> Option<(std::ops::Range<usize>, bool)> {
+        if range.is_empty() {
+            return None;
+        }
         let at = self
             .runs
             .partition_point(|run| run.decoded.end <= range.start);
-        let run = self
-            .runs
-            .get(at)
-            .filter(|run| run.decoded.start <= range.start && range.end <= run.decoded.end)?;
-        let start = run.source + range.start - run.decoded.start;
-        let end = start + range.len();
-        // Never use a fabricated carrier boundary to justify a raw finding.
-        (start > 0 && end < self.source.len()).then_some(start..end)
+        let mut cursor = range.start;
+        let mut source: Option<std::ops::Range<usize>> = None;
+        let mut changed = false;
+        for run in self.runs.iter().skip(at) {
+            if run.decoded.start > cursor {
+                return None;
+            }
+            let end = range.end.min(run.decoded.end);
+            let mapped = if run.decoded.len() == run.source.len() {
+                (run.source.start + cursor - run.decoded.start)
+                    ..(run.source.start + end - run.decoded.start)
+            } else {
+                // Never widen a partial UTF-8 capture to a whole Unicode escape.
+                if cursor != run.decoded.start || end != run.decoded.end {
+                    return None;
+                }
+                changed = true;
+                run.source.clone()
+            };
+            if let Some(source) = source.as_mut() {
+                if source.end != mapped.start {
+                    return None;
+                }
+                source.end = mapped.end;
+            } else {
+                source = Some(mapped);
+            }
+            cursor = end;
+            if cursor == range.end {
+                return source.map(|source| (source, changed));
+            }
+        }
+        None
     }
 
     fn project(&self, local: &[Run]) -> Self {
         let mut runs = Vec::new();
         let mut at = 0;
         for run in local {
-            let end = run.source + run.decoded.len();
+            if run.decoded.len() != run.source.len() {
+                if let Some((source, _)) = self.map(run.source.clone()) {
+                    push_run(
+                        &mut runs,
+                        Run {
+                            decoded: run.decoded.clone(),
+                            source,
+                        },
+                    );
+                }
+                continue;
+            }
             while self
                 .runs
                 .get(at)
-                .is_some_and(|parent| parent.decoded.end <= run.source)
+                .is_some_and(|parent| parent.decoded.end <= run.source.start)
             {
                 at += 1;
             }
@@ -112,23 +253,28 @@ impl<'a> Provenance<'a> {
                 .runs
                 .iter()
                 .skip(at)
-                .take_while(|parent| parent.decoded.start < end)
+                .take_while(|parent| parent.decoded.start < run.source.end)
             {
-                let start = run.source.max(parent.decoded.start);
-                let end = end.min(parent.decoded.end);
-                push_run(
-                    &mut runs,
-                    Run {
-                        decoded: (run.decoded.start + start - run.source)
-                            ..(run.decoded.start + end - run.source),
-                        source: parent.source + start - parent.decoded.start,
-                    },
-                );
+                let start = run.source.start.max(parent.decoded.start);
+                let end = run.source.end.min(parent.decoded.end);
+                if let Some((source, _)) = self.map(start..end) {
+                    push_run(
+                        &mut runs,
+                        Run {
+                            decoded: (run.decoded.start + start - run.source.start)
+                                ..(run.decoded.start + end - run.source.start),
+                            source,
+                        },
+                    );
+                }
             }
         }
         Self {
             source: self.source,
+            base: self.base,
+            line: self.line,
             runs,
+            boundaries: Rc::clone(&self.boundaries),
         }
     }
 }
@@ -146,6 +292,10 @@ pub(crate) struct Preflight<'a> {
     native: BlockScanner<'a>,
     record: Zeroizing<Vec<u8>>,
     used: usize,
+    total: u64,
+    base: u64,
+    line: u64,
+    first_line: u64,
     line_start: usize,
     utf16_carrier: bool,
     synthetic_seed: bool,
@@ -160,6 +310,10 @@ impl<'a> Preflight<'a> {
                 .map_err(|_| ScanError::Engine)?,
             record: Zeroizing::new(vec![0; CARRIER_BYTES]),
             used: 0,
+            total: 0,
+            base: 0,
+            line: 1,
+            first_line: 1,
             line_start: 0,
             utf16_carrier: false,
             synthetic_seed: false,
@@ -167,8 +321,17 @@ impl<'a> Preflight<'a> {
         })
     }
 
-    pub(crate) fn advance(&mut self, bytes: &[u8]) -> Result<(), ScanError> {
+    pub(crate) fn advance(
+        &mut self,
+        bytes: &[u8],
+        consume: &mut Consumer<'_>,
+    ) -> Result<(), ScanError> {
         for &byte in bytes {
+            self.total = self.total.checked_add(1).ok_or(ScanError::Budget)?;
+            self.line = self
+                .line
+                .checked_add(u64::from(byte == b'\n'))
+                .ok_or(ScanError::Budget)?;
             // Physical LF is not a decoded record boundary in UTF16LE/BE. Keep
             // the bounded NUL-bearing carrier together, including multiple lines.
             // An excessive carrier blocks; it is never truncated and certified.
@@ -194,11 +357,12 @@ impl<'a> Preflight<'a> {
                         0,
                         &mut self.budget,
                         None,
+                        consume,
                     )?;
                     let padded_end = trimmed.last() == Some(&b'=');
                     self.line_start = self.used;
                     if padded_end {
-                        self.inspect_record()?;
+                        self.inspect_record(consume)?;
                     }
                 } else {
                     // A prefix (e.g. `secret: `) must not discard the first
@@ -215,7 +379,7 @@ impl<'a> Preflight<'a> {
                         append(&mut seed, tail)?;
                         append(&mut seed, b"\n")?;
                     }
-                    self.inspect_record()?;
+                    self.inspect_record(consume)?;
                     self.record
                         .get_mut(..seed.len())
                         .ok_or(ScanError::Budget)?
@@ -229,15 +393,20 @@ impl<'a> Preflight<'a> {
         Ok(())
     }
 
-    pub(crate) fn finish(mut self) -> Result<(), ScanError> {
-        self.inspect_record()
+    pub(crate) fn finish(mut self, consume: &mut Consumer<'_>) -> Result<(), ScanError> {
+        self.inspect_record(consume)
     }
 
-    fn inspect_record(&mut self) -> Result<(), ScanError> {
+    fn inspect_record(&mut self, consume: &mut Consumer<'_>) -> Result<(), ScanError> {
         // Line and joined-run checks share one budget for this bounded carrier,
         // not a lifetime file counter. Ambiguous overlong base64 runs block.
         let bytes = self.record.get(..self.used).ok_or(ScanError::Budget)?;
-        let provenance = (!self.synthetic_seed).then(|| Provenance::identity(bytes));
+        let provenance = (!self.synthetic_seed).then(|| {
+            let mut origin = Provenance::identity(bytes);
+            origin.base = self.base;
+            origin.line = self.first_line;
+            origin
+        });
         inspect(
             self.scanner,
             &mut self.native,
@@ -245,12 +414,15 @@ impl<'a> Preflight<'a> {
             0,
             &mut self.budget,
             provenance.as_ref(),
+            consume,
         )?;
         self.record
             .get_mut(..self.used)
             .ok_or(ScanError::Budget)?
             .zeroize();
         self.used = 0;
+        self.base = self.total;
+        self.first_line = self.line;
         self.line_start = 0;
         self.synthetic_seed = false;
         self.budget = Budget::default();
@@ -259,7 +431,7 @@ impl<'a> Preflight<'a> {
 }
 
 #[derive(Default)]
-struct Budget {
+pub(super) struct Budget {
     bytes: usize,
     candidates: usize,
 }
@@ -273,7 +445,7 @@ impl Budget {
         Ok(())
     }
 
-    fn charge_work(&mut self, bytes: usize) -> Result<(), ScanError> {
+    pub(super) fn charge_work(&mut self, bytes: usize) -> Result<(), ScanError> {
         self.bytes = self.bytes.checked_add(bytes).ok_or(ScanError::Budget)?;
         self.candidates += 1;
         if self.bytes > DECODE_BYTES || self.candidates > CANDIDATES {
@@ -290,6 +462,7 @@ fn inspect(
     depth: usize,
     budget: &mut Budget,
     provenance: Option<&Provenance<'_>>,
+    consume: &mut Consumer<'_>,
 ) -> Result<(), ScanError> {
     if bytes.contains(&b'\\') || bytes.contains(&b'%') {
         for json in [true, false] {
@@ -304,7 +477,15 @@ fn inspect(
                         return Err(ScanError::Budget);
                     }
                     let mapped = provenance.map(|parent| parent.project(&local));
-                    check(scanner, native, &decoded, depth, budget, mapped.as_ref())?;
+                    check(
+                        scanner,
+                        native,
+                        &decoded,
+                        depth,
+                        budget,
+                        mapped.as_ref(),
+                        consume,
+                    )?;
                 }
             }
         }
@@ -342,11 +523,11 @@ fn inspect(
                     let mut utf8 = Zeroizing::new([0; 4]);
                     append(&mut decoded, ch.encode_utf8(&mut *utf8).as_bytes())?;
                 }
-                check(scanner, native, &decoded, depth, budget, None)?;
+                check(scanner, native, &decoded, depth, budget, None, consume)?;
             }
         }
     }
-    inspect_base64(scanner, native, bytes, depth, budget)
+    inspect_base64(scanner, native, bytes, depth, budget, consume)
 }
 
 fn inspect_base64(
@@ -355,6 +536,7 @@ fn inspect_base64(
     bytes: &[u8],
     depth: usize,
     budget: &mut Budget,
+    consume: &mut Consumer<'_>,
 ) -> Result<(), ScanError> {
     if bytes.contains(&b'\n') {
         // Also inspect independent lines: joining unpadded unrelated carriers
@@ -365,15 +547,15 @@ fn inspect_base64(
         budget.charge_work(bytes.len())?;
         let mut joined = output(bytes.len());
         for line in bytes.split_inclusive(|byte| *byte == b'\n') {
-            inspect_base64_tokens(scanner, native, line, depth, budget)?;
+            inspect_base64_tokens(scanner, native, line, depth, budget, consume)?;
             append(&mut joined, trim_layout(line))?;
             if line.last() == Some(&b'\n') {
                 append(&mut joined, b"\n")?;
             }
         }
-        inspect_base64_tokens(scanner, native, &joined, depth, budget)
+        inspect_base64_tokens(scanner, native, &joined, depth, budget, consume)
     } else {
-        inspect_base64_tokens(scanner, native, bytes, depth, budget)
+        inspect_base64_tokens(scanner, native, bytes, depth, budget, consume)
     }
 }
 
@@ -399,6 +581,7 @@ fn inspect_base64_tokens(
     bytes: &[u8],
     depth: usize,
     budget: &mut Budget,
+    consume: &mut Consumer<'_>,
 ) -> Result<(), ScanError> {
     let config = GeneralPurposeConfig::new()
         .with_decode_padding_mode(DecodePaddingMode::Indifferent)
@@ -435,7 +618,7 @@ fn inspect_base64_tokens(
             if let Ok(used) = engine.decode_slice(candidate, &mut decoded) {
                 decoded.get_mut(used..).ok_or(ScanError::Budget)?.zeroize();
                 decoded.truncate(used);
-                check(scanner, native, &decoded, depth, budget, None)?;
+                check(scanner, native, &decoded, depth, budget, None, consume)?;
             }
         }
     }
@@ -449,16 +632,25 @@ fn check(
     depth: usize,
     budget: &mut Budget,
     provenance: Option<&Provenance<'_>>,
+    consume: &mut Consumer<'_>,
 ) -> Result<(), ScanError> {
     if let Some(origin) = provenance {
         // Raw-match evidence also examines bytes: don't hide that repeated work
         // behind tiny decoded candidates or exempt it from the carrier budget.
         budget.charge_work(origin.source.len())?;
     }
-    if scanner.confirm_decoded(native, decoded, provenance)? {
+    if scanner.confirm_decoded(native, decoded, provenance, budget, consume)? {
         return Err(ScanError::UnsupportedEncoding);
     }
-    inspect(scanner, native, decoded, depth + 1, budget, provenance)
+    inspect(
+        scanner,
+        native,
+        decoded,
+        depth + 1,
+        budget,
+        provenance,
+        consume,
+    )
 }
 
 fn output(capacity: usize) -> Zeroizing<Vec<u8>> {
@@ -507,10 +699,18 @@ fn unescape(
                     runs,
                     Run {
                         decoded: literal_output..output.len(),
-                        source: literal_input,
+                        source: literal_input..at,
                     },
                 );
+                let start = output.len();
                 append(output, &[value])?;
+                push_run(
+                    runs,
+                    Run {
+                        decoded: start..output.len(),
+                        source: at..at + 3,
+                    },
+                );
                 changed = true;
                 at += 3;
                 literal_input = at;
@@ -519,27 +719,24 @@ fn unescape(
             }
         } else if json && byte == b'\\' {
             if input.get(at + 1) == Some(&b'u') {
-                if let Some(unit) = unicode_unit(input, at) {
-                    let (scalar, used) = if (0xd800..=0xdbff).contains(&unit) {
-                        let low =
-                            unicode_unit(input, at + 6).ok_or(ScanError::UnsupportedEncoding)?;
-                        if !(0xdc00..=0xdfff).contains(&low) {
-                            return Err(ScanError::UnsupportedEncoding);
-                        }
-                        (0x10000 + ((unit - 0xd800) << 10) + low - 0xdc00, 12)
-                    } else {
-                        (unit, 6)
-                    };
-                    let ch = char::from_u32(scalar).ok_or(ScanError::UnsupportedEncoding)?;
+                if let Some((ch, used)) = unicode_scalar(input, at)? {
                     let mut utf8 = Zeroizing::new([0; 4]);
                     push_run(
                         runs,
                         Run {
                             decoded: literal_output..output.len(),
-                            source: literal_input,
+                            source: literal_input..at,
                         },
                     );
+                    let start = output.len();
                     append(output, ch.encode_utf8(&mut *utf8).as_bytes())?;
+                    push_run(
+                        runs,
+                        Run {
+                            decoded: start..output.len(),
+                            source: at..at + used,
+                        },
+                    );
                     changed = true;
                     at += used;
                     literal_input = at;
@@ -559,10 +756,18 @@ fn unescape(
                     runs,
                     Run {
                         decoded: literal_output..output.len(),
-                        source: literal_input,
+                        source: literal_input..at,
                     },
                 );
+                let start = output.len();
                 append(output, &[escaped])?;
+                push_run(
+                    runs,
+                    Run {
+                        decoded: start..output.len(),
+                        source: at..at + 2,
+                    },
+                );
                 changed = true;
                 at += 2;
                 literal_input = at;
@@ -577,10 +782,29 @@ fn unescape(
         runs,
         Run {
             decoded: literal_output..output.len(),
-            source: literal_input,
+            source: literal_input..at,
         },
     );
     Ok(changed)
+}
+
+fn unicode_scalar(input: &[u8], at: usize) -> Result<Option<(char, usize)>, ScanError> {
+    let Some(unit) = unicode_unit(input, at) else {
+        return Ok(None);
+    };
+    let (scalar, used) = if (0xd800..=0xdbff).contains(&unit) {
+        let low = unicode_unit(input, at + 6).ok_or(ScanError::UnsupportedEncoding)?;
+        if !(0xdc00..=0xdfff).contains(&low) {
+            return Err(ScanError::UnsupportedEncoding);
+        }
+        (0x10000 + ((unit - 0xd800) << 10) + low - 0xdc00, 12)
+    } else {
+        (unit, 6)
+    };
+    Ok(Some((
+        char::from_u32(scalar).ok_or(ScanError::UnsupportedEncoding)?,
+        used,
+    )))
 }
 
 fn unicode_unit(bytes: &[u8], at: usize) -> Option<u32> {
@@ -636,7 +860,7 @@ mod tests {
                 &mut runs,
                 Run {
                     decoded: 1..2,
-                    source: 1,
+                    source: 1..2,
                 },
             );
         }
@@ -644,10 +868,29 @@ mod tests {
             &mut runs,
             Run {
                 decoded: 2..3,
-                source: 2,
+                source: 2..3,
             },
         );
         assert_eq!(runs.len(), PROVENANCE_RUNS);
+        Ok(())
+    }
+
+    #[test]
+    fn nested_projection_keeps_unicode_atoms_indivisible() -> Result<(), ScanError> {
+        let source = br"x%F0%9F%98%80\u0061\uD83D\uDE00!";
+        let mut percent = output(source.len());
+        let mut runs = Vec::new();
+        assert!(unescape(source, false, &mut percent, &mut runs)?);
+        let parent = Provenance::identity(source).project(&runs);
+        let mut json = output(percent.len());
+        runs.clear();
+        assert!(unescape(&percent, true, &mut json, &mut runs)?);
+        let mapped = parent.project(&runs);
+        assert_eq!(mapped.encoded(1..5), Some(1..13));
+        assert_eq!(mapped.encoded(5..6), Some(13..19));
+        assert_eq!(mapped.encoded(6..10), Some(19..31));
+        assert!(mapped.encoded(7..8).is_none());
+        assert!(mapped.original(1..5).is_none());
         Ok(())
     }
 

@@ -223,6 +223,46 @@ class ComparatorTests(unittest.TestCase):
         decision = compare.compare(current, baseline, policy, public=True)
         self.assertEqual(decision["metrics"]["cpu_total"]["status"], "rerun-required")
 
+    def test_metric_gate_and_resource_policy_are_strictly_validated(self):
+        for configuration in ({"kind": "deterministic", "tolerance": 0.1, "gate": "warn"}, {"kind": "advisory", "tolerance": 0.1, "gate": "fail"},
+                              {"kind": "deterministic", "tolerance": 0.1, "typo": 1}, {"kind": "statistical", "tolerance": True}):
+            with self.assertRaises(ValueError):
+                compare.compare(report(), None, {"metrics": {"wall": configuration}})
+        for resources in ([], {"other": {"tolerance": 0.1}}, {"peak_temp_bytes": {}}, {"peak_temp_bytes": {"tolerance": 0.3}},
+                          {"peak_temp_bytes": {"tolerance": -0.1}}, {"peak_temp_bytes": {"tolerance": 0.1, "ceiling": 1}}):
+            with self.assertRaises(ValueError):
+                compare.compare(report(), None, {**POLICY, "resources": resources})
+
+    def test_advisory_gate_reports_but_never_fails_or_refreshes(self):
+        policy = {"metrics": {"wall": {"kind": "statistical", "tolerance": 0.1, "gate": "advisory"}, "instructions": {"kind": "deterministic", "tolerance": 0.02, "gate": "advisory"}}}
+        current = report()
+        current["samples"] = {"wall": [200.0] * 10, "instructions": [2000] * 10}
+        decision = compare.compare(current, report(), policy, public=True)
+        self.assertFalse(decision["fail"])
+        for name in policy["metrics"]:
+            self.assertEqual((decision["metrics"][name]["status"], decision["metrics"][name]["gated"]), ("advisory-regressed", False))
+        current["fingerprint"]["rustc"] = "different"
+        decision = compare.compare(current, report(), policy, public=True)
+        self.assertFalse(decision["fail"])
+        self.assertNotIn("refresh_required", decision)
+        self.assertEqual(decision["metrics"]["instructions"]["status"], "advisory-incompatible")
+
+    def test_peak_temp_policy_headroom_applies_only_without_reviewed_ceiling(self):
+        policy = {**POLICY, "resources": {"peak_temp_bytes": {"tolerance": 0.1}}}
+        current = report()
+        current["exact"]["peak_temp_bytes"] = 55
+        decision = compare.compare(current, report(), policy, public=True)
+        self.assertFalse(decision["fail"])
+        self.assertEqual((decision["metrics"]["peak_temp_bytes"]["ceiling"], decision["metrics"]["peak_temp_bytes"]["status"]), (55, "at-ceiling"))
+        current["exact"]["peak_temp_bytes"] = 56
+        self.assertTrue(compare.compare(current, report(), policy, public=True)["fail"])
+        reviewed = {**report(), "resource_ceilings": {"peak_temp_bytes": 52}}
+        current["exact"]["peak_temp_bytes"] = 53
+        decision = compare.compare(current, reviewed, policy, public=True)
+        self.assertTrue(decision["fail"])
+        self.assertEqual(decision["metrics"]["peak_temp_bytes"]["ceiling_source"], "reviewed-ceiling")
+        self.assertTrue(compare.compare(current, report(), POLICY, public=True)["fail"])
+
     def test_semantic_corpus_change_requires_review_not_autorefresh(self):
         baseline = report()
         current = copy.deepcopy(baseline)

@@ -14,6 +14,14 @@ HARDWARE = ("cpu_model", "nproc")
 # "advisory" metrics are sampled and reported like statistical ones but never gate
 # (e.g. user/system components whose redistribution is not a CPU regression).
 SAMPLED = ("statistical", "advisory")
+# Issue #52: a policy entry may set gate = "advisory" to keep an otherwise
+# deterministic or statistical observation in reports without letting it fail a PR
+# (e.g. scanner cache sub-counters until #46 establishes determinism).
+GATES = ("fail", "advisory")
+METRIC_KEYS = {"kind", "tolerance", "gate"}
+# Upper bound on the policy-derived resource headroom; larger envelopes belong in a
+# reviewed baseline resource_ceilings entry (#47), not in a policy multiplier.
+MAX_RESOURCE_TOLERANCE = 0.25
 SEMANTICS = ("corpus_revision", "rules_revision")
 
 
@@ -65,10 +73,37 @@ def policy_options(policy: dict[str, Any]) -> tuple[int, int]:
     if not policy["metrics"]:
         raise ValueError("measurement policy cannot be empty")
     for configuration in policy["metrics"].values():
-        tolerance = configuration["tolerance"]
-        if configuration["kind"] not in ("deterministic",) + SAMPLED or isinstance(tolerance, bool) or not isinstance(tolerance, (int, float)) or not math.isfinite(tolerance) or tolerance < 0:
+        if not isinstance(configuration, dict) or set(configuration) - METRIC_KEYS:
             raise ValueError("invalid metric configuration")
+        tolerance = configuration["tolerance"]
+        if configuration["kind"] not in ("deterministic",) + SAMPLED or not finite_fraction(tolerance):
+            raise ValueError("invalid metric configuration")
+        if configuration.get("gate", "fail") not in GATES or (configuration["kind"] == "advisory" and configuration.get("gate", "advisory") != "advisory"):
+            raise ValueError("invalid metric gate")
+    resource_tolerance(policy)
     return rounds, minimum
+
+
+def finite_fraction(value: object) -> bool:
+    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value) and value >= 0
+
+
+def advisory_only(configuration: dict[str, Any]) -> bool:
+    return configuration["kind"] == "advisory" or configuration.get("gate", "fail") == "advisory"
+
+
+def resource_tolerance(policy: dict[str, Any]) -> float:
+    """Policy headroom over a baseline's recorded peak when no reviewed ceiling exists."""
+    resources = policy.get("resources", {})
+    if not isinstance(resources, dict) or set(resources) - {RESOURCE_PEAK}:
+        raise ValueError("unknown resource policy schema")
+    configuration = resources.get(RESOURCE_PEAK, {"tolerance": 0})
+    if not isinstance(configuration, dict) or set(configuration) != {"tolerance"}:
+        raise ValueError("invalid resource policy")
+    tolerance = configuration["tolerance"]
+    if not finite_fraction(tolerance) or tolerance > MAX_RESOURCE_TOLERANCE:
+        raise ValueError("invalid resource policy")
+    return tolerance
 
 
 def observations(report: dict[str, Any], policy: dict[str, Any], rounds: int, minimum: int) -> dict[str, dict[str, Any]]:
@@ -93,15 +128,24 @@ def refresh(result: dict[str, Any], reason: str, public: bool) -> None:
     result["fail"] |= public
 
 
-def peak_ceiling(baseline: dict[str, Any]) -> int:
-    """Only committed/reviewed input defines the envelope; never infer one from current data."""
+def peak_ceiling(baseline: dict[str, Any], tolerance: float = 0) -> tuple[int, str]:
+    """Only committed/reviewed input defines the envelope; never infer one from current data.
+
+    A reviewed baseline ceiling always wins, even if it is tighter than the policy
+    headroom: policy can never silently raise a reviewed envelope. Without one, the
+    ceiling is the baseline's recorded peak plus the reviewed policy tolerance.
+    """
     ceilings = baseline.get("resource_ceilings", {})
     if not isinstance(ceilings, dict) or set(ceilings) - {RESOURCE_PEAK}:
         raise ValueError("unknown resource ceiling schema")
-    ceiling = ceilings.get(RESOURCE_PEAK, baseline["exact"][RESOURCE_PEAK])
-    if type(ceiling) is not int or ceiling < baseline["exact"][RESOURCE_PEAK]:
+    recorded = baseline["exact"][RESOURCE_PEAK]
+    if RESOURCE_PEAK in ceilings:
+        ceiling, source = ceilings[RESOURCE_PEAK], "reviewed-ceiling"
+    else:
+        ceiling, source = recorded + math.floor(recorded * tolerance), "recorded-peak-plus-policy-tolerance"
+    if type(ceiling) is not int or ceiling < recorded:
         raise ValueError("reviewed resource ceiling must cover its recorded high-water mark")
-    return ceiling
+    return ceiling, source
 
 
 def compare(current: dict[str, Any], baseline: dict[str, Any] | None, policy: dict[str, Any], *, public: bool = False, rerun: dict[str, Any] | None = None, first_public_bootstrap: bool = False) -> dict[str, Any]:
@@ -157,16 +201,24 @@ def compare(current: dict[str, Any], baseline: dict[str, Any] | None, policy: di
             continue
         result["metrics"][name].update(status="fail" if changed and public else "advisory-record-only" if changed else "unchanged", gated=public, expected=counter_value(name, previous_exact[name]))
         result["fail"] |= changed and public
-    ceiling = peak_ceiling(baseline)
+    ceiling, ceiling_source = peak_ceiling(baseline, resource_tolerance(policy))
     peak = max(exact[RESOURCE_PEAK], rerun_exact[RESOURCE_PEAK] if rerun_exact is not None else 0)
     exceeded = peak > ceiling
-    result["metrics"][RESOURCE_PEAK] = {"status": "fail" if exceeded and public else "advisory-record-only" if exceeded else "below-ceiling" if peak < ceiling else "at-ceiling", "gated": public, "observed": peak, "ceiling": ceiling}
+    result["metrics"][RESOURCE_PEAK] = {"status": "fail" if exceeded and public else "advisory-record-only" if exceeded else "below-ceiling" if peak < ceiling else "at-ceiling", "gated": public, "observed": peak, "ceiling": ceiling, "ceiling_source": ceiling_source}
     result["fail"] |= exceeded and public
     for name, configuration in policy["metrics"].items():
         decision = result["metrics"][name]
         kind, tolerance = configuration["kind"], configuration["tolerance"]
         threshold = previous[name]["new_median"] * (1 + tolerance)
         decision["threshold"] = threshold
+        if kind == "deterministic" and advisory_only(configuration):
+            # Checked before toolchain compatibility so an advisory counter can never
+            # request a refresh (which fails public runs).
+            if not matching(fingerprint, old_fingerprint, TOOLCHAIN):
+                decision.update(status="advisory-incompatible", gated=False, reason="toolchain mismatch; advisory metric NOT gated")
+            else:
+                decision.update(status="advisory-regressed" if decision["interval"][0] > threshold else "unchanged", gated=False, reason="advisory metric reported only; never gated")
+            continue
         if kind == "deterministic" and not matching(fingerprint, old_fingerprint, TOOLCHAIN):
             decision["status"] = "refresh-required-incompatible"
             refresh(result, "compiler-tools-cache-flags-or-profile-changed", public)
@@ -175,8 +227,8 @@ def compare(current: dict[str, Any], baseline: dict[str, Any] | None, policy: di
             decision.update(status="advisory-incompatible", gated=False, reason="CPU/nproc mismatch; statistical metric NOT gated")
             continue
         regressed = decision["interval"][0] > threshold
-        if kind == "advisory":
-            decision.update(status="advisory-regressed" if regressed else "unchanged", gated=False, reason="component reported only; its total is the gated metric")
+        if advisory_only(configuration):
+            decision.update(status="advisory-regressed" if regressed else "unchanged", gated=False, reason="advisory metric reported only; never gated")
             continue
         decision.update(status="unchanged", gated=public)
         if regressed and not public:

@@ -202,6 +202,59 @@ These runs measured older source with one shared binary per commit. They are gat
   weakened to hide this: tolerances, `noise_study_complete = false` and the absent
   `resource_ceilings` are unchanged. Any calibration is an owner decision in those issues.
 
+## Gate calibration replay (issue 52, 2026-12-01)
+
+[Issue 52](https://github.com/nigel-upstart/disk-archive/issues/52) later changed the
+gate policy. The sections above describe the earlier policy and stay as recorded. The new
+classes and thresholds are in the [harness README](../bench/README.md#metric-classes-issue-52).
+In summary, runner-noise rusage and scanner cache sub-counters are advisory. `scanner.Ir`
+(+3%), same-CPU `wall`/`cpu_total` (+10%), `peak_rss_bytes` (+10%) and `peak_temp_bytes`
+(recorded peak +10% without a reviewed ceiling) are coarse guardrails that still fail.
+Exact counters and the redaction/gzip_sha256 kernels (`Ir` +2%/+1%, cache events +2%/+5%)
+are hard gates. The candidate stays inactive in `bench/candidates/`. `noise_study_complete`,
+`bench/baseline/` and `resource_ceilings` are unchanged. Activation remains the reviewed
+path in [#49](https://github.com/nigel-upstart/disk-archive/issues/49), and the envelope
+remains [#47](https://github.com/nigel-upstart/disk-archive/issues/47).
+
+The same artifacts were downloaded again and their ZIP digests matched the table above.
+Each was replayed through the production `python3 -B bench/gate.py --public` with the
+new policy. Results are by exit code: 0 passes; 1 and 75 (rerun required) do not.
+
+| Population | Comparisons | Exit 0 | Exit 1 or 75 | Previous policy |
+| --- | ---: | ---: | ---: | --- |
+| Ten `c2964b8` runs, every ordered pair | 90 | 90 | 0 | 60 failing pairs |
+| Nine `c2964b8` noise runs vs the committed candidate | 9 | 9 | 0 | 3 failing |
+| Current-main `95bb7a7` run 46575536056 vs the candidate | 1 | 1 | 0 | exit 1 (`peak_temp_bytes`) |
+| Three same-binary `3a06b31` runs, every ordered pair | 6 | 6 | 0 | 5 failing (`peak_temp_bytes`, `scanner.*` cache) |
+
+The scanner cache counters still drift on unchanged source. In the 90 pairs they report
+`advisory-regressed` for `scanner.DLmw` (23 pairs), `scanner.D1mr` (17) and `scanner.D1mw`
+(1), with `gated=false`. No pair reached a `wall`, `cpu_total` or `peak_rss_bytes`
+confirmation. Zero false failures in this population does not mean future runs will
+never false-fail. #46 still owns scanner determinism.
+
+Real-change control: each `3a06b31` report used as current against the `c2964b8` candidate
+still exits 1. The failures are `bytes_uploaded` and all seven `redaction.*` counters (the
+#42 redaction change), and `peak_rss_bytes` needs confirmation in the two runs that measured
+~6% higher RSS. Seeded controls in `bench/test_calibration.py` cover the rest. They mutate a
+copy of the committed candidate under the production policy and assert exit 1 for each case:
+- exact-invariant mismatches;
+- stable kernel counters one event above threshold;
+- `scanner.Ir` above +3%;
+- a peak temp one byte over the envelope;
+- confirmed same-CPU time and RSS regressions.
+
+They also assert exit 0 for advisory noise and for cross-CPU time.
+
+Correction ([#57](https://github.com/nigel-upstart/disk-archive/issues/57), 2026-12-02):
+the replay above was recorded with `redaction.Ir` at +1% and `peak_rss_bytes` at +5%.
+Before #54 merged, the owner restored the earlier `bench/policy.toml` values of 2% and
+10%, and the summary above now uses them. The replay was not re-run at these values.
+Looser thresholds cannot turn a passing pair into a failing one, so the unchanged-source
+rows still hold. The `3a06b31` real-change control still exits 1 on `bytes_uploaded` and
+the `redaction.*` counters, which moved by far more than 2%. At +10%, the ~6% higher RSS
+in two of those runs no longer requests a `peak_rss_bytes` confirmation.
+
 ## Issue 7 acceptance
 
 | Criterion | Status |
