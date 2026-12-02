@@ -748,9 +748,8 @@ fn run() -> Result<()> {
     };
     let runtime = builder.build().map_err(|_| ())?;
     let receipt = runtime.block_on(collect(&corpus, digest, &telemetry))?;
-    // The mock runtime inside `telemetry` must drop outside any async context.
-    drop(runtime);
-    drop(telemetry);
+    // `telemetry` (declared first, so dropped after `runtime`) owns the mock runtime,
+    // which must drop outside any async context.
     let data = serde_json::to_vec(&receipt).map_err(|_| ())?;
     let mut file = OpenOptions::new()
         .create_new(true)
