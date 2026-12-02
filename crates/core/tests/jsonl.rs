@@ -104,6 +104,30 @@ fn json_guard_blocks_invalid_literal_and_whole_line_rewrites() -> TestResult {
     for (input, raw, drops) in [
         (r#"{"keep":true,"id":123456}"#, Some("123456"), vec![]),
         (r#"{"keep":"\ud83d\ude00"}"#, Some(r"\ude00"), vec![]),
+        (
+            r#"{"secret":1,"[REDACTED-synthetic]":2}"#,
+            Some("secret"),
+            vec![],
+        ),
+        (
+            r#"{"a":"prefixABCDE","b":"FGHIJsuffix"}"#,
+            Some(r#"ABCDE","b":"FGHIJ"#),
+            vec![],
+        ),
+        (
+            concat!(
+                "{\"-----",
+                "BEGIN PRIVATE KEY-----dummy-----END PRIVATE KEY-----\":1}"
+            ),
+            None,
+            vec![],
+        ),
+        (
+            r#"{"log":"API_TOKEN=\"abc\" tail","keep":"\ud800"}"#,
+            None,
+            vec![],
+        ),
+        (r#"{"\udc00":"leave alone"}"#, None, vec![]),
         (r#"{"keep":true}"#, None, vec![1]),
         (r#"{"keep":"API_TOKEN=dummy"}"#, Some("REDACTED"), vec![]),
     ] {

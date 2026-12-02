@@ -1,7 +1,7 @@
 //! Recognize valid JSON records without rebuilding them. Decode strings only for
 //! env matching; copy untouched source bytes around each mapped value span.
 
-use std::sync::LazyLock;
+use std::{ops::Range, sync::LazyLock};
 
 use regex::bytes::Regex;
 use serde::de::IgnoredAny;
@@ -12,19 +12,45 @@ use super::{ENV_NAME, ENV_REPLACEMENT, RedactError, append};
 static ASSIGNMENT: LazyLock<Result<Regex, RedactError>> =
     LazyLock::new(|| Regex::new(ENV_NAME).map_err(|_| RedactError::Invalid));
 
-pub(super) fn is_record(line: &[u8]) -> bool {
-    let Ok(line) = std::str::from_utf8(line) else {
-        return false;
+pub(super) fn is_record(line: &[u8]) -> Result<bool, RedactError> {
+    let Ok(text) = std::str::from_utf8(line) else {
+        return Ok(false);
     };
-    if serde_json::from_str::<IgnoredAny>(line).is_err() {
-        return false;
+    if serde_json::from_str::<IgnoredAny>(text).is_err() {
+        return Ok(false);
     }
-    // IgnoredAny validates the grammar without retaining decoded strings, but
-    // skips surrogate pairing. Also check that every escape is a complete atom.
-    if line.as_bytes().contains(&b'\\') {
-        return strings(line.as_bytes(), |_, _, _| Ok(())).is_ok();
+    // IgnoredAny checks syntax without retaining decoded strings but skips
+    // surrogate pairing. Unsupported escapes in JSON must not enter the
+    // legacy plain-text path.
+    if line.contains(&b'\\') {
+        let mut strings = Strings::new(line);
+        while strings.next_string()?.is_some() {}
     }
-    true
+    Ok(true)
+}
+
+// Compare everything outside string-value interiors, including member names
+// and their source spellings. Valid JSON syntax alone permits key collisions.
+pub(super) fn require_same_structure(original: &[u8], rewritten: &[u8]) -> Result<(), RedactError> {
+    if original == rewritten {
+        return Ok(());
+    }
+    if !is_record(rewritten)? {
+        return Err(RedactError::JsonBoundary);
+    }
+    let (mut before, mut after) = (Strings::new(original), Strings::new(rewritten));
+    let (mut a, mut b) = (0, 0);
+    loop {
+        match (before.next_value()?, after.next_value()?) {
+            (Some(left), Some(right))
+                if original.get(a..left.start) == rewritten.get(b..right.start) =>
+            {
+                (a, b) = (left.end, right.end);
+            }
+            (None, None) if original.get(a..) == rewritten.get(b..) => return Ok(()),
+            _ => return Err(RedactError::JsonBoundary),
+        }
+    }
 }
 
 pub(super) fn redact_env(line: &[u8], limit: usize) -> Result<(Vec<u8>, u64), RedactError> {
@@ -33,9 +59,12 @@ pub(super) fn redact_env(line: &[u8], limit: usize) -> Result<(Vec<u8>, u64), Re
     let mut count = 0_u64;
     if may_contain_assignment(line) {
         let assignment = ASSIGNMENT.as_ref().map_err(|err| *err)?;
-        strings(line, |start, raw, is_key| {
+        let mut strings = Strings::new(line);
+        while let Some((span, is_key)) = strings.next_string()? {
+            let start = span.start;
+            let raw = line.get(span).ok_or(RedactError::JsonBoundary)?;
             if !may_contain_assignment(raw) {
-                return Ok(());
+                continue;
             }
             let escaped = raw.contains(&b'\\');
             let decoded = if escaped {
@@ -77,8 +106,7 @@ pub(super) fn redact_env(line: &[u8], limit: usize) -> Result<(Vec<u8>, u64), Re
                 copied = start + to;
                 count = count.checked_add(1).ok_or(RedactError::Budget)?;
             }
-            Ok(())
-        })?;
+        }
     }
     append(
         &mut out,
@@ -127,20 +155,30 @@ fn quoted_len(quote: u8, body: &[u8]) -> Result<usize, RedactError> {
     Err(RedactError::JsonBoundary)
 }
 
-/// Visit string interiors in source order. Only call after JSON grammar checking.
-fn strings(
-    line: &[u8],
-    mut visit: impl FnMut(usize, &[u8], bool) -> Result<(), RedactError>,
-) -> Result<(), RedactError> {
-    let mut offset = 0;
-    while let Some(quote) = line
-        .get(offset..)
-        .and_then(|tail| tail.iter().position(|&b| b == b'"'))
-    {
-        let start = offset + quote + 1;
+/// Walk string interiors without allocating an offset table or decoded tree.
+/// The caller has already checked JSON grammar.
+struct Strings<'a> {
+    line: &'a [u8],
+    offset: usize,
+}
+
+impl<'a> Strings<'a> {
+    fn new(line: &'a [u8]) -> Self {
+        Self { line, offset: 0 }
+    }
+
+    fn next_string(&mut self) -> Result<Option<(Range<usize>, bool)>, RedactError> {
+        let Some(quote) = self
+            .line
+            .get(self.offset..)
+            .and_then(|tail| tail.iter().position(|&b| b == b'"'))
+        else {
+            return Ok(None);
+        };
+        let start = self.offset + quote + 1;
         let mut end = start;
         loop {
-            let tail = line.get(end..).ok_or(RedactError::JsonBoundary)?;
+            let tail = self.line.get(end..).ok_or(RedactError::JsonBoundary)?;
             match tail.first() {
                 Some(b'"') => break,
                 Some(b'\\') => end += escape(tail)?.0,
@@ -148,16 +186,23 @@ fn strings(
                 None => return Err(RedactError::JsonBoundary),
             }
         }
-        offset = end + 1;
-        let suffix = line.get(offset..).ok_or(RedactError::JsonBoundary)?;
+        self.offset = end + 1;
+        let suffix = self
+            .line
+            .get(self.offset..)
+            .ok_or(RedactError::JsonBoundary)?;
         let is_key = suffix.iter().find(|&&b| !b.is_ascii_whitespace()) == Some(&b':');
-        visit(
-            start,
-            line.get(start..end).ok_or(RedactError::JsonBoundary)?,
-            is_key,
-        )?;
+        Ok(Some((start..end, is_key)))
     }
-    Ok(())
+
+    fn next_value(&mut self) -> Result<Option<Range<usize>>, RedactError> {
+        while let Some((span, is_key)) = self.next_string()? {
+            if !is_key {
+                return Ok(Some(span));
+            }
+        }
+        Ok(None)
+    }
 }
 
 fn decode(mut raw: &[u8]) -> Result<Zeroizing<Vec<u8>>, RedactError> {

@@ -72,7 +72,7 @@ pub enum RedactError {
     Invalid,
     /// Ambiguous, mismatched, overlapping, or unterminated PEM boundaries.
     PemBoundary,
-    /// An ambiguous JSON string edit or a rewrite that would invalidate a valid record.
+    /// Unsupported JSON escapes, ambiguous edits, or a change to the record structure.
     JsonBoundary,
     /// Read failed; partial output must be discarded.
     Read,
@@ -266,7 +266,7 @@ impl RedactionPlan {
                 return Err(RedactError::PemBoundary);
             }
             // Validate original bytes before substitutions can erase or alter delimiters.
-            let is_json = json::is_record(&line);
+            let is_json = json::is_record(&line)?;
             let Some((bounded, pem_count)) = pem.push(&line)? else {
                 if is_json {
                     return Err(RedactError::JsonBoundary);
@@ -290,7 +290,7 @@ impl RedactionPlan {
             }
             if is_json
                 && guarded_bytes.as_slice() != line.as_slice()
-                && !json::is_record(&guarded_bytes)
+                && !json::is_record(&guarded_bytes)?
             {
                 return Err(RedactError::JsonBoundary);
             }
@@ -323,9 +323,7 @@ impl RedactionPlan {
         let line = Zeroizing::new(line);
         let count = u64::try_from(count).map_err(|_| RedactError::Budget)?;
         let (line, n) = if is_json {
-            if line.as_slice() != original && !json::is_record(&line) {
-                return Err(RedactError::JsonBoundary);
-            }
+            json::require_same_structure(original, &line)?;
             json::redact_env(&line, self.limits.max_output_line_bytes)?
         } else {
             self.redact_plain_env(&line)?
