@@ -464,9 +464,6 @@ async fn forward(
     target: SocketAddr,
     delay: Duration,
 ) -> Result<Response<Incoming>, ObservationError> {
-    if !delay.is_zero() {
-        tokio::time::sleep(delay).await;
-    }
     let result = async {
         if request.uri().scheme().is_some() || !valid_path(request.uri().path()) {
             return Err(ObservationError);
@@ -511,6 +508,11 @@ async fn forward(
             Ok(())
         })?;
         let _guard = RequestGuard(observed.clone());
+        // Delay only after the attempt is counted and active, so an attempt interrupted
+        // during the delay is still a recorded request, never a silently omitted one.
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
         let uri = format!(
             "http://{target}{}",
             request.uri().path_and_query().ok_or(ObservationError)?

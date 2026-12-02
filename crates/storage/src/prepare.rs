@@ -88,9 +88,12 @@ pub struct UploadPreparer {
     counters: Option<Arc<Counters>>,
 }
 
-/// Exact reserved spool quota shared by every clone. A reservation is counted only after
-/// its semaphore permit is held and uncounted before that permit is released, so the
-/// observed value and its peak never exceed the configured disk budget.
+/// Recorded spool reservations shared by every clone. A reservation is counted only after
+/// its semaphore permit is held and uncounted before that permit is released, so the value
+/// and its peak never exceed the semaphore's holdings (capped at the disk budget). Because
+/// acquisition and recording are separate steps, the peak is a lower bound on the
+/// instantaneous holdings: a reservation released before a concurrent one is recorded
+/// is not counted together with it.
 #[derive(Default)]
 struct Gauge {
     reserved: AtomicU64,
@@ -253,9 +256,10 @@ impl UploadPreparer {
             - u64::try_from(self.disk.available_permits()).unwrap_or(0) * DISK_UNIT
     }
 
-    /// Exact peak of simultaneously reserved spool quota (rounded up to 64 KiB units)
+    /// Peak of simultaneously recorded spool reservations (rounded up to 64 KiB units)
     /// across every clone: prepared uploads waiting in queues plus uploads in flight.
-    /// Logical admission bytes, not allocated RAM, RSS or filesystem blocks.
+    /// Never above the disk budget; a lower bound on the semaphore's true peak holdings
+    /// (see `Gauge`). Logical admission bytes, not allocated RAM, RSS or filesystem blocks.
     #[must_use]
     pub fn peak_reserved_disk_bytes(&self) -> u64 {
         self.gauge.peak.load(Ordering::SeqCst)

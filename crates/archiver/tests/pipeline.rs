@@ -485,7 +485,7 @@ fn minimum_capacity_pipeline_has_backpressure_without_writer_deadlock()
             },
             disk_archive_storage::BlockingPool::from_shared(services.pool.semaphore()),
         )?;
-        // A clone shares the exact disk semaphore and reservation gauge with the pipeline.
+        // A clone shares the disk semaphore and reservation gauge with the pipeline.
         let preparer = services.preparer.clone();
         let observed = services.counters.clone();
         // Hold the FIRST upload until the byte budget is fully reserved, i.e. one spool in

@@ -260,9 +260,11 @@ the bottleneck. The synthetic mock and proxy run on a separate runtime. Limits a
 fixed in `bench/responsiveness.toml` *before* any measurement; the evidence records
 the commit that last changed that file.
 
-- **Bytes.** `peak_reserved_spool_bytes` is the exact peak of reserved gzip-spool quota
+- **Bytes.** `peak_reserved_spool_bytes` is the peak of recorded gzip-spool reservations
   (64 KiB units) across every `UploadPreparer` clone. It covers prepared uploads waiting
-  in queues plus uploads in flight. `peak_temp_bytes` is the exact peak of logical
+  in queues plus uploads in flight. It never exceeds the budget, because the disk
+  semaphore caps the holdings. It is a lower bound on the semaphore's true peak, since
+  acquiring and recording are separate steps. `peak_temp_bytes` is the peak of logical
   snapshot, rewrite and spool bytes. Both are logical admission bytes, not RAM. Peak
   live items must equal `4 * (workers + queue) + 1`, which shows every queue was full.
   The SDK transfer-manager memory budget is enforced by the SDK; its peak is not

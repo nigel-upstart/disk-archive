@@ -88,7 +88,12 @@ def evaluate(receipt: dict, limits: dict) -> list[dict]:
 
 def build() -> Path:
     environment = dict(os.environ)
-    environment["RUSTFLAGS"] = (environment.get("RUSTFLAGS", "") + " --cfg tokio_unstable").strip()
+    # Cargo ignores RUSTFLAGS when CARGO_ENCODED_RUSTFLAGS is set; extend whichever applies.
+    if "CARGO_ENCODED_RUSTFLAGS" in environment:
+        encoded = environment["CARGO_ENCODED_RUSTFLAGS"]
+        environment["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join([*(encoded.split("\x1f") if encoded else []), "--cfg", "tokio_unstable"])
+    else:
+        environment["RUSTFLAGS"] = (environment.get("RUSTFLAGS", "") + " --cfg tokio_unstable").strip()
     environment["CARGO_TARGET_DIR"] = str(TARGET_DIR)
     command = ["cargo", "build", "--release", "-p", "disk-archive-benchmarks", "--features", "responsiveness",
                "--bin", "perf-pipeline", "--locked", "--message-format=json-render-diagnostics"]

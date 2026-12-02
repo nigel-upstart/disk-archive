@@ -621,7 +621,7 @@ async fn collect(corpus: &Path, binary_sha256: String, telemetry: &Telemetry) ->
         pool: pool.clone(),
         scanner: scanner.clone(),
         store: store.clone(),
-        // Clones share the disk semaphore and its exact reservation gauge.
+        // Clones share the disk semaphore and its reservation gauge.
         preparer: preparer.clone(),
         counters: counters.clone(),
     };
