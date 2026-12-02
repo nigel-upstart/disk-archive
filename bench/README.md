@@ -71,7 +71,9 @@ multipart functional control is not multipart E2E throughput evidence.
 `collectors/pipeline.rs` now executes all 502 native rules, actual G bounded pipeline,
 SQLite, source rewrite/delete, H preparation/SDK and the measuring proxy. It copies
 only the bounded generated corpus into a new owned temporary directory. An explicit
-encoded-secret fixture must remain byte-identical/Blocked with no upload intent.
+carrier-edge Unicode-escaped fixture has no admitted source mapping and must
+remain byte-identical/Blocked with no upload intent. Interior mapped escapes have
+separate scanner and archive-path redaction controls.
 Independent corpus offsets certify preserved bytes outside plants and valid redaction
 markers inside them; actual downloads certify gzip/source hashes and native-clean
 output. Manifest root/index/data contents, ordered digests and all-history rows are

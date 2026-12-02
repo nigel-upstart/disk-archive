@@ -31,7 +31,7 @@ fn carriers() -> Result<Vec<Vec<u8>>, Box<dyn std::error::Error>> {
     binary.push(b' ');
     assert!(std::str::from_utf8(&binary).is_err());
     let mut carriers = vec![
-        format!("{{\"value\":\"{json}\"}}\n").into_bytes(),
+        format!("{{\"value\":\"{json}\",\"opaque\":\"{encoded}\"}}\n").into_bytes(),
         percent.into_bytes(),
         encoded.as_bytes().to_vec(),
         format!("PAYLOAD={encoded}\n").into_bytes(),
@@ -169,4 +169,148 @@ fn wrapped(encoded: &[u8], width: usize) -> Vec<u8> {
         output.extend_from_slice(b"\r\n");
     }
     output
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn escaped_spans_preserve_records_and_unmapped_inputs_retain_originals()
+-> Result<(), Box<dyn std::error::Error>> {
+    use disk_archive_storage::StoreOptions;
+    let fixture = Fixture::new(0)?;
+    let scanner = Arc::new(Scanner::builtin(disk_archive_scanner::Limits::default())?);
+    let (secret, unicode, percent) = escaped_spellings()?;
+    let safe = format!(
+        "{{\"public\":\"before\"}}\n{{\"literal\":\"{secret}\",\"hidden\":\"{unicode}\",\"url\":\"{percent}\",\"tail\":42}}\n{{\"public\":\"after\"}}\n"
+    );
+    let mut expected = safe.clone();
+    assert!(
+        scanner
+            .scan(safe.as_bytes(), |finding| {
+                expected = expected.replace(
+                    finding.raw(),
+                    &format!("[REDACTED-{}]", finding.redaction_label()),
+                );
+                Ok(())
+            })?
+            .findings
+            >= 3
+    );
+    let blocked = [
+        // Missing metadata cannot excuse a transformed secret, even after callbacks.
+        format!("{}{{\"hidden\":\"{unicode}\"}}\n", "x%20".repeat(4097)).into_bytes(),
+        // Carrier budget exhaustion remains a file-level failure.
+        vec![b'A'; 1_048_577],
+        // A doubled-backslash needle variant would start inside the preceding
+        // JSON escape and leave an invalid escape behind; block instead.
+        format!(
+            r#"{{"hidden":"\\\u0067{}","tail":42}}"#,
+            secret.get(1..).ok_or("synthetic secret")?
+        )
+        .into_bytes(),
+    ];
+    tokio::fs::write(fixture.root.join("safe.jsonl"), safe).await?;
+    for (index, input) in blocked.iter().enumerate() {
+        tokio::fs::write(fixture.root.join(format!("blocked-{index}.jsonl")), input).await?;
+    }
+    let mock = MockS3::start().await?;
+    let store = Arc::new(SdkStore::new(
+        mock.client(),
+        StoreOptions {
+            bucket: "synthetic-archive".into(),
+            multipart_threshold: 8 * 1_048_576,
+            part_size: 8 * 1_048_576,
+            concurrency: 2,
+            in_flight_bytes: 32 * 1_048_576,
+        },
+    )?);
+    let services = fixture.services(store, scanner.clone())?;
+    let report = pipeline::run(
+        Arc::new(fixture.config()?),
+        Options {
+            max_file_bytes: 2 * 1_048_576,
+            ..options()
+        },
+        services,
+        CancellationToken::new(),
+    )
+    .await?;
+    assert_eq!(report.deleted, 1);
+    assert_eq!(report.retained, blocked.len());
+    assert_eq!(mock.source_put_attempts(), 1);
+    assert_eq!(fixture.remaining()?, blocked.len());
+    for (index, input) in blocked.iter().enumerate() {
+        assert!(
+            tokio::fs::read(fixture.root.join(format!("blocked-{index}.jsonl")))
+                .await?
+                .eq(input)
+        );
+    }
+    let pool = BlockingPool::new(1)?;
+    let database = fixture.work.join("state.sqlite");
+    let rows = pool
+        .run(&CancellationToken::new(), move || read_rows(database))
+        .await?;
+    assert_eq!(
+        rows.iter()
+            .filter(
+                |row| row.status == disk_archive::state::Status::Blocked && row.expected.is_none()
+            )
+            .count(),
+        blocked.len()
+    );
+    for row in rows
+        .iter()
+        .filter(|row| row.status == disk_archive::state::Status::Deleted)
+    {
+        verify_redacted_object(&mock, row, &expected, &scanner).await?;
+    }
+    mock.shutdown().await?;
+    Ok(())
+}
+
+fn escaped_spellings() -> Result<(String, String, String), Box<dyn std::error::Error>> {
+    use std::fmt::Write as _;
+    let secret = format!(
+        "ghp_{}",
+        "aB3dE5gH7jK9mN2pQ4sT6vW8yZ1cF0iL"
+            .repeat(2)
+            .chars()
+            .take(36)
+            .collect::<String>()
+    );
+    let mut unicode = String::new();
+    let mut percent = String::new();
+    for byte in secret.bytes() {
+        write!(&mut unicode, "\\u{byte:04x}")?;
+        write!(&mut percent, "%{byte:02X}")?;
+    }
+    Ok((secret, unicode, percent))
+}
+
+async fn verify_redacted_object(
+    mock: &MockS3,
+    row: &Row,
+    expected: &str,
+    scanner: &Scanner,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let response = mock
+        .client()
+        .get_object()
+        .bucket("synthetic-archive")
+        .key(&row.key)
+        .send()
+        .await?;
+    let gzip = response.body.collect().await?.into_bytes();
+    let mut output = zeroize::Zeroizing::new(Vec::new());
+    flate2::read::GzDecoder::new(gzip.as_ref())
+        .take(65_537)
+        .read_to_end(&mut output)?;
+    assert!(output.as_slice().eq(expected.as_bytes()));
+    for line in output
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+    {
+        assert!(serde_json::from_slice::<serde_json::Value>(line).is_ok());
+    }
+    assert_eq!(scanner.scan(output.as_slice(), |_| Ok(()))?.findings, 0);
+    Ok(())
 }
