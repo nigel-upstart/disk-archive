@@ -212,19 +212,6 @@ impl MeasuringProxy {
         Self::start(mock.endpoint()).await
     }
 
-    /// Like [`Self::around_mock`], but every proxied request first waits `delay` on the
-    /// Tokio timer: a deliberately slow loopback S3 for backpressure/stall measurements.
-    ///
-    /// # Errors
-    /// Missing/non-loopback fixture endpoint or listener failure.
-    #[cfg(feature = "sdk")]
-    pub async fn around_mock_delayed(
-        mock: &disk_archive_storage::test_support::MockS3,
-        delay: Duration,
-    ) -> Result<Self, ObservationError> {
-        Self::start_delayed(mock.endpoint(), delay).await
-    }
-
     /// Clone the fixture's fixed fake credentials/configuration and replace ONLY its endpoint.
     #[cfg(feature = "sdk")]
     #[must_use]
