@@ -10,6 +10,9 @@
 - Rust unsafe code is forbidden. Keep `crates/verified` free of dependencies and
   verify it only with its separately pinned Verus toolchain. Do not silently
   substitute a workspace build for proof checking.
+- Do not write tautological assertions. A test must not restate a value authored in
+  code or config, such as a tolerance, threshold or limit in `bench/policy.toml`.
+  Read the value from its source and test the behavior it controls.
 - All user-specific configuration belongs in gitignored `.env`; tracked
   `.env.example` contains placeholders only. Never log finding values, credentials,
   or runtime state. Never operate on the running Python archiver or its files.

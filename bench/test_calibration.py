@@ -21,8 +21,8 @@ BENCH = Path(__file__).resolve().parent
 POLICY = BENCH / "policy.toml"
 CANDIDATE = BENCH / "candidates" / "run-46541408370.json"
 EVENTS = ("I1mr", "D1mr", "D1mw", "ILmr", "DLmr", "DLmw")
-ADVISORY = {"cpu_user", "cpu_system", "voluntary_context_switches", "involuntary_context_switches", *(f"scanner.{event}" for event in EVENTS)}
 STABLE = ("redaction", "gzip_sha256")
+GUARDRAILS = ("wall", "cpu_total", "peak_rss_bytes")
 
 
 def scaled(values, factor):
@@ -35,6 +35,7 @@ class CalibrationTests(unittest.TestCase):
         self.root = Path(self.temporary.name)
         self.baseline_data = json.loads(CANDIDATE.read_text())
         self.policy = tomllib.loads(POLICY.read_text())
+        self.advisory = {name for name, value in self.policy["metrics"].items() if value["kind"] == "advisory" or value.get("gate") == "advisory"}
         self.baseline = self.root / "baseline.json"
         self.baseline.write_text(json.dumps(self.baseline_data))
         self.count = 0
@@ -76,20 +77,11 @@ class CalibrationTests(unittest.TestCase):
         data["samples"][name] = [value]
         return data
 
-    def test_policy_classification_matches_issue_52(self):
-        metrics = self.policy["metrics"]
-        advisory = {name for name, value in metrics.items() if value["kind"] == "advisory" or value.get("gate") == "advisory"}
-        self.assertEqual(advisory, ADVISORY)
-        self.assertEqual(metrics["scanner.Ir"], {"kind": "deterministic", "tolerance": 0.03})
-        for kernel in STABLE:
-            self.assertEqual(metrics[f"{kernel}.Ir"], {"kind": "deterministic", "tolerance": 0.01})
-        for event in EVENTS:
-            self.assertEqual(metrics[f"gzip_sha256.{event}"], {"kind": "deterministic", "tolerance": 0.05})
-            self.assertEqual(metrics[f"redaction.{event}"], {"kind": "deterministic", "tolerance": 0.02})
-        for name, tolerance in (("wall", 0.10), ("cpu_total", 0.10), ("peak_rss_bytes", 0.05)):
-            self.assertEqual(metrics[name], {"kind": "statistical", "tolerance": tolerance})
-        self.assertEqual(self.policy["resources"], {"peak_temp_bytes": {"tolerance": 0.10}})
-        self.assertFalse(self.policy["noise_study_complete"])
+    def tolerance(self, name):
+        return self.policy["metrics"][name]["tolerance"]
+
+    def counter_limit(self, name):
+        return math.floor(self.counter(name) * (1 + self.tolerance(name)))
 
     def test_unchanged_candidate_passes_and_baseline_is_never_written(self):
         original = self.baseline.read_bytes()
@@ -99,11 +91,12 @@ class CalibrationTests(unittest.TestCase):
 
     def test_noisy_advisory_metrics_cannot_fail(self):
         data = self.current()
-        for name in ADVISORY:
+        self.assertTrue(self.advisory)
+        for name in self.advisory:
             factor = 10 if name == "cpu_system" else 5 if "context" in name else 1.5
             data["samples"][name] = scaled(data["samples"][name], factor)
         decision = self.assertPasses(data)
-        for name in ADVISORY:
+        for name in self.advisory:
             self.assertEqual(decision["metrics"][name]["status"], "advisory-regressed", name)
             self.assertFalse(decision["metrics"][name]["gated"], name)
 
@@ -120,15 +113,17 @@ class CalibrationTests(unittest.TestCase):
     def test_cross_cpu_time_and_memory_remain_advisory(self):
         data = self.current()
         data["fingerprint"]["cpu_model"] = "different CPU model"
-        for name in ("wall", "cpu_total", "peak_rss_bytes"):
-            data["samples"][name] = scaled(data["samples"][name], 1.4)
+        for name in GUARDRAILS:
+            data["samples"][name] = scaled(data["samples"][name], 1 + 4 * self.tolerance(name))
         decision = self.assertPasses(data)
-        for name in ("wall", "cpu_total", "peak_rss_bytes"):
+        for name in GUARDRAILS:
             self.assertEqual(decision["metrics"][name]["status"], "advisory-incompatible", name)
             self.assertFalse(decision["metrics"][name]["gated"], name)
 
     def test_same_cpu_guardrails_tolerate_noise_and_fail_confirmed_regressions(self):
-        for name, noise, regression in (("wall", 1.05, 1.3), ("cpu_total", 1.05, 1.3), ("peak_rss_bytes", 1.02, 1.08)):
+        for name in GUARDRAILS:
+            # Noise stays inside the policy tolerance; the regression is well beyond it.
+            noise, regression = 1 + self.tolerance(name) / 2, 1 + 3 * self.tolerance(name)
             data = self.current()
             data["samples"][name] = scaled(data["samples"][name], noise)
             self.assertPasses(data)
@@ -139,15 +134,15 @@ class CalibrationTests(unittest.TestCase):
             self.assertPasses(data, rerun=self.current())
 
     def test_scanner_instruction_guardrail(self):
-        value = self.counter("scanner.Ir")
-        self.assertPasses(self.with_counter("scanner.Ir", math.floor(value * 1.03)))
-        self.assertFails(self.with_counter("scanner.Ir", math.floor(value * 1.03) + 1), "scanner.Ir")
+        limit = self.counter_limit("scanner.Ir")
+        self.assertPasses(self.with_counter("scanner.Ir", limit))
+        self.assertFails(self.with_counter("scanner.Ir", limit + 1), "scanner.Ir")
 
     def test_stable_kernel_counters_fail_just_above_threshold(self):
         for kernel in STABLE:
             for event in ("Ir",) + EVENTS:
                 name = f"{kernel}.{event}"
-                limit = math.floor(self.counter(name) * (1 + self.policy["metrics"][name]["tolerance"]))
+                limit = self.counter_limit(name)
                 self.assertPasses(self.with_counter(name, limit))
                 self.assertFails(self.with_counter(name, limit + 1), name)
 
@@ -174,7 +169,7 @@ class CalibrationTests(unittest.TestCase):
 
     def test_peak_temp_envelope(self):
         recorded = self.baseline_data["exact"]["peak_temp_bytes"]
-        ceiling = recorded + math.floor(recorded * 0.10)
+        ceiling = recorded + math.floor(recorded * self.policy["resources"]["peak_temp_bytes"]["tolerance"])
         data = self.current()
         data["exact"]["peak_temp_bytes"] = ceiling
         decision = self.assertPasses(data)
@@ -192,7 +187,7 @@ class CalibrationTests(unittest.TestCase):
         self.assertFails(data, "peak_temp_bytes")
 
     def test_production_cli_exit_codes(self):
-        regression = self.with_counter("gzip_sha256.Ir", math.floor(self.counter("gzip_sha256.Ir") * 1.02))
+        regression = self.with_counter("gzip_sha256.Ir", self.counter_limit("gzip_sha256.Ir") + 1)
         noise = self.with_counter("scanner.D1mr", self.counter("scanner.D1mr") * 2)
         for data, expected in ((noise, 0), (regression, 1)):
             command = [sys.executable, "-B", str(BENCH / "gate.py"), "--public", "--current", str(self.write(data)), "--baseline", str(self.baseline), "--decision", str(self.root / f"decision-{expected}.json")]
