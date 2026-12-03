@@ -278,11 +278,10 @@ impl RedactionPlan {
             };
             let bounded = Zeroizing::new(bounded);
             let (transformed, count) = if drop_line {
-                (b"[REDACTED-LINE]\n".to_vec(), 1)
+                (Zeroizing::new(b"[REDACTED-LINE]\n".to_vec()), 1)
             } else {
                 self.transform(&bounded, &line, is_json)?
             };
-            let transformed = Zeroizing::new(transformed);
             if transformed.len() > self.limits.max_output_line_bytes {
                 return Err(RedactError::Budget);
             }
@@ -323,14 +322,13 @@ impl RedactionPlan {
         line: &[u8],
         original: &[u8],
         is_json: bool,
-    ) -> Result<(Vec<u8>, u64), RedactError> {
+    ) -> Result<(Zeroizing<Vec<u8>>, u64), RedactError> {
         if is_json {
             // Find and redact env values before literal edits can alter an
             // assignment name or cut through its value boundary.
             let (env_redacted, env_count) =
                 json::redact_env(line, self.limits.max_output_line_bytes)?;
             json::require_same_structure(original, &env_redacted)?;
-            let env_redacted = Zeroizing::new(env_redacted);
 
             // A literal edit must not leave a partial escape atom, such as the
             // `u0041` tail of `\u0041`, that still parses as different text.
@@ -345,6 +343,7 @@ impl RedactionPlan {
                 needles::AlignedError::Limit => RedactError::Budget,
                 needles::AlignedError::Split => RedactError::JsonBoundary,
             })?;
+            let line = Zeroizing::new(line);
             json::require_same_structure(original, &line)?;
             let literal_count = u64::try_from(literal_count).map_err(|_| RedactError::Budget)?;
             Ok((
@@ -357,6 +356,7 @@ impl RedactionPlan {
             let (line, literal_count) =
                 needles::replace_all_bounded(line, &self.needles, self.literal_output_limit)
                     .map_err(|_| RedactError::Budget)?;
+            let line = Zeroizing::new(line);
             let literal_count = u64::try_from(literal_count).map_err(|_| RedactError::Budget)?;
             let (line, env_count) = self.redact_plain_env(&line)?;
             Ok((
@@ -368,7 +368,7 @@ impl RedactionPlan {
         }
     }
 
-    fn redact_plain_env(&self, line: &[u8]) -> Result<(Vec<u8>, u64), RedactError> {
+    fn redact_plain_env(&self, line: &[u8]) -> Result<(Zeroizing<Vec<u8>>, u64), RedactError> {
         let mut output = Zeroizing::new(Vec::new());
         let mut pos = 0;
         let mut count = 0_u64;
@@ -393,7 +393,7 @@ impl RedactionPlan {
             line.get(pos..).ok_or(RedactError::Invalid)?,
             self.limits.max_output_line_bytes,
         )?;
-        Ok((std::mem::take(&mut *output), count))
+        Ok((output, count))
     }
 }
 

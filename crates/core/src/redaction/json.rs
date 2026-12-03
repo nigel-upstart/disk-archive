@@ -86,7 +86,10 @@ pub(super) fn forbidden_cuts(line: &[u8]) -> Result<Vec<bool>, RedactError> {
     Ok(forbidden)
 }
 
-pub(super) fn redact_env(line: &[u8], limit: usize) -> Result<(Vec<u8>, u64), RedactError> {
+pub(super) fn redact_env(
+    line: &[u8],
+    limit: usize,
+) -> Result<(Zeroizing<Vec<u8>>, u64), RedactError> {
     let mut out = Zeroizing::new(Vec::new());
     let mut copied = 0;
     let mut count = 0_u64;
@@ -168,7 +171,7 @@ pub(super) fn redact_env(line: &[u8], limit: usize) -> Result<(Vec<u8>, u64), Re
         line.get(copied..).ok_or(RedactError::JsonBoundary)?,
         limit,
     )?;
-    Ok((std::mem::take(&mut *out), count))
+    Ok((out, count))
 }
 
 fn may_contain_assignment(bytes: &[u8]) -> bool {
