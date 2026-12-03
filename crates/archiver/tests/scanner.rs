@@ -3,7 +3,7 @@
 use std::io::Read;
 
 use disk_archive::{
-    Error,
+    BlockReason, Error,
     scanner::{self, Finding, ScanEngine, ScanReport},
 };
 
@@ -47,7 +47,7 @@ impl ScanEngine for Swallow {
 fn a_zero_byte_partial_scan_is_not_a_clean_file() {
     assert_eq!(
         scanner::scan(&Partial, b"not read".as_slice(), |_| Ok(())),
-        Err(Error::Blocked)
+        Err(Error::BlockedAt(BlockReason::ScanIncomplete))
     );
 }
 
@@ -57,7 +57,7 @@ fn a_swallowed_callback_error_poisons_complete_scan() {
         scanner::scan(&Swallow, b"synthetic-value".as_slice(), |_| Err(
             Error::Budget
         )),
-        Err(Error::Blocked)
+        Err(Error::BlockedAt(BlockReason::ScanIncomplete))
     );
 }
 
@@ -81,6 +81,6 @@ impl ScanEngine for WrongCounts {
 fn successful_eof_with_false_byte_or_finding_counts_is_rejected() {
     assert_eq!(
         scanner::scan(&WrongCounts, b"synthetic".as_slice(), |_| Ok(())),
-        Err(Error::Blocked)
+        Err(Error::BlockedAt(BlockReason::ScanIncomplete))
     );
 }
