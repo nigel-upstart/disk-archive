@@ -119,7 +119,7 @@ pub(super) fn redact_env(line: &[u8], limit: usize) -> Result<(Vec<u8>, u64), Re
                 let len = match quotes.open {
                     // `"AUTH=first second"`: the enclosing quote bounds the value,
                     // and its closing quote stays in place.
-                    Some(quote) => quoted_len(quote, value)? - 1,
+                    Some(quote) => enclosed_len(quote, value)?,
                     None => value_len(value)?,
                 };
                 next = name.end() + len;
@@ -220,6 +220,16 @@ fn value_len(mut value: &[u8]) -> Result<usize, RedactError> {
     Ok(total - value.len())
 }
 
+// `"AUTH=first second"suffix` continues the same shell word after the
+// enclosing quote. That continuation is not replaced in place, so block it.
+fn enclosed_len(quote: u8, value: &[u8]) -> Result<usize, RedactError> {
+    let len = quoted_len(quote, value)?;
+    match value.get(len) {
+        None | Some(b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c) => Ok(len - 1),
+        Some(_) => Err(RedactError::JsonBoundary),
+    }
+}
+
 fn quoted_len(quote: u8, body: &[u8]) -> Result<usize, RedactError> {
     let mut escaped = false;
     for (i, &byte) in body.iter().take(4097).enumerate() {
@@ -233,6 +243,11 @@ fn quoted_len(quote: u8, body: &[u8]) -> Result<usize, RedactError> {
         // would end this scan early. Single quotes are literal.
         if quote == b'"' && !escaped && (byte == b'`' || body.get(i..i + 2) == Some(b"$(")) {
             return Err(RedactError::JsonBoundary);
+        }
+        // `"${VAR:-"a b"}"` nests quotes inside the expansion; only simple
+        // `${NAME}` forms, which cannot contain a quote, are scanned through.
+        if quote == b'"' && !escaped && body.get(i..i + 2) == Some(b"${") {
+            expansion_len(body.get(i + 1..).ok_or(RedactError::JsonBoundary)?)?;
         }
         escaped = !escaped && quote == b'"' && byte == b'\\';
     }

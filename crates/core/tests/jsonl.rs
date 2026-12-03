@@ -71,6 +71,11 @@ fn env_redaction_preserves_raw_json_outside_values() -> TestResult {
             1,
         ),
         (
+            r#"{"log":"AUTH=\"${DUMMY_VAR} two\" keep"}"#,
+            r#"{"log":"AUTH=[REDACTED] keep"}"#,
+            1,
+        ),
+        (
             r#"{"log":"don't set AUTH=dummy keep"}"#,
             r#"{"log":"don't set AUTH=[REDACTED] keep"}"#,
             1,
@@ -115,6 +120,8 @@ fn ambiguous_env_boundary_or_member_name_fails_closed() -> TestResult {
         r#"{"log":"AUTH=word\"no close"}"#,
         r#"{"log":"\"AUTH=enclosing quote never closes"}"#,
         r#"{"log":"x'AUTH=enclosing quote never closes"}"#,
+        r#"{"log":"\"AUTH=first second\"suffix run"}"#,
+        r#"{"log":"AUTH=\"${VAR:-\"first second\"}\" keep"}"#,
         r#"{"log":"AUTH=$'first\\'second secret'"}"#,
         r#"{"log":"AUTH=$(printf 'one two')"}"#,
         r#"{"log":"AUTH=\"$(printf \"one two\")\" tail"}"#,
