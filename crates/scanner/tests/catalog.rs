@@ -48,14 +48,7 @@ fn planted_and_benign_catalog() -> Result<(), Box<dyn std::error::Error>> {
         record.extend_from_slice(suffix);
         assert_eq!(scanner.scan(record.as_slice(), |_| Ok(()))?.findings, 0);
     }
-    // Known legacy-decoder carriers cannot be certified clean. Offset-aware
-    // redaction is not required: static rejection retains the original in G.
-    for (_, encoded) in support::encoding_variants()? {
-        assert_eq!(
-            scanner.scan(encoded.as_slice(), |_| Ok(())),
-            Err(ScanError::UnsupportedEncoding)
-        );
-    }
+    encoded_controls(&scanner)?;
     literal_escape_redaction(&scanner)?;
     // Verification is a fresh in-process scan, never content-deduplicated away.
     assert!(scanner.scan(input.as_slice(), |_| Ok(()))?.findings >= manifest.len() as u64);
@@ -166,6 +159,42 @@ fn literal_escape_redaction(scanner: &Scanner) -> Result<(), Box<dyn std::error:
             output = clean;
         }
         assert_eq!(scanner.scan(output.as_slice(), |_| Ok(()))?.findings, 0);
+    }
+    Ok(())
+}
+
+fn encoded_controls(scanner: &Scanner) -> Result<(), Box<dyn std::error::Error>> {
+    // Safe mapped escapes produce source needles; opaque carriers still block.
+    for (name, encoded) in support::encoding_variants()? {
+        if matches!(name, "json-unicode" | "url-percent") {
+            let mut builder =
+                PlanBuilder::new(RedactionLimits::default()).map_err(|_| "plan configuration")?;
+            assert!(
+                scanner
+                    .scan(encoded.as_slice(), |finding| {
+                        builder
+                            .push(&FindingRaw {
+                                label: finding.redaction_label(),
+                                raw: finding.raw(),
+                            })
+                            .map_err(|_| ScanError::Consumer)
+                    })?
+                    .findings
+                    > 0
+            );
+            let mut output = Zeroizing::new(Vec::new());
+            builder
+                .finish([])
+                .map_err(|_| "plan finish")?
+                .redact(encoded.as_slice(), &mut *output)
+                .map_err(|_| "redact")?;
+            assert_eq!(scanner.scan(output.as_slice(), |_| Ok(()))?.findings, 0);
+        } else {
+            assert_eq!(
+                scanner.scan(encoded.as_slice(), |_| Ok(())),
+                Err(ScanError::UnsupportedEncoding)
+            );
+        }
     }
     Ok(())
 }

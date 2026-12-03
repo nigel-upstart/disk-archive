@@ -42,7 +42,10 @@ def main() -> None:
             report["encoded_variants"][name] = {
                 "expected": 1, "trufflehog_recalled": int(recalled),
                 "trufflehog_detector_counts": dict(sorted(counts.items())),
-                "native_scope": "same-catalog decoded confirmation blocks file with UnsupportedEncoding; pinned by catalog test",
+                "native_scope": ("same-catalog confirmation maps exact escaped source spans for verified redaction"
+                                 if name in {"json-unicode", "url-percent"} else
+                                 "same-catalog decoded confirmation blocks file with UnsupportedEncoding")
+                                + "; pinned by catalog test",
             }
     # TH is a comparison, not the independent manifest gate. Misses are reported.
     destination = Path("target/scanner-parity.json")
