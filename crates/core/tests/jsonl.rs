@@ -81,6 +81,16 @@ fn env_redaction_preserves_raw_json_outside_values() -> TestResult {
             1,
         ),
         (
+            r#"{"log":"AUTH=$\"one two\" tail"}"#,
+            r#"{"log":"AUTH=[REDACTED] tail"}"#,
+            1,
+        ),
+        (
+            r#"{"log":"\"<(x) AUTH=one two\" tail"}"#,
+            r#"{"log":"\"<(x) AUTH=[REDACTED]\" tail"}"#,
+            1,
+        ),
+        (
             r#"{"log":"\"${HOME}/x AUTH=one two\" tail"}"#,
             r#"{"log":"\"${HOME}/x AUTH=[REDACTED]\" tail"}"#,
             1,
@@ -140,6 +150,10 @@ fn ambiguous_env_boundary_or_member_name_fails_closed() -> TestResult {
         r#"{"log":"x'prefix AUTH=first second' tail"}"#,
         r#"{"log":"$'AUTH=first\\' second' tail"}"#,
         r#"{"log":"\"${VAR:-\"AUTH=first second\"}\" tail"}"#,
+        r#"{"log":"x'prefix \" AUTH=first second\" third' tail"}"#,
+        r#"{"log":"AUTH=<(printf dummy) tail"}"#,
+        r#"{"log":"AUTH=x>(printf dummy) tail"}"#,
+        r#"{"log":"cat <(echo AUTH=first second) tail"}"#,
         r#"{"log":"\"AUTH=first second\"suffix run"}"#,
         r#"{"log":"AUTH=\"${VAR:-\"first second\"}\" keep"}"#,
         r#"{"log":"AUTH=$'first\\'second secret'"}"#,

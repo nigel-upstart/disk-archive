@@ -118,10 +118,9 @@ pub(super) fn redact_env(line: &[u8], limit: usize) -> Result<(Vec<u8>, u64), Re
                 quotes.advance(text, next, name.start())?;
                 let value = text.get(name.end()..).ok_or(RedactError::JsonBoundary)?;
                 // A skipped apostrophe may have opened a quote after all
-                // (`x'pre AUTH=a b'`); a later `'` makes the value ambiguous.
-                if quotes.open.is_none()
-                    && quotes.apostrophe
-                    && last_apostrophe.is_some_and(|at| at >= name.end())
+                // (`x'pre AUTH=a b'`, `x'pre " AUTH=a b" c'`); any later `'`
+                // makes the value ambiguous, whatever quote is open now.
+                if quotes.apostrophe && last_apostrophe.is_some_and(|at| at >= name.end())
                 {
                     return Err(RedactError::JsonBoundary);
                 }
@@ -186,7 +185,10 @@ impl QuoteState {
             // quote state after them is unknown.
             let nested = byte == b'`'
                 || byte == b'$' && text.get(at + 1) == Some(&b'(')
-                || byte == b'$' && self.open.is_none() && text.get(at + 1) == Some(&b'\'');
+                || byte == b'$' && self.open.is_none() && text.get(at + 1) == Some(&b'\'')
+                || matches!(byte, b'<' | b'>')
+                    && self.open.is_none()
+                    && text.get(at + 1) == Some(&b'(');
             if nested && self.open != Some(b'\'') {
                 return Err(RedactError::JsonBoundary);
             }
@@ -243,6 +245,8 @@ fn value_len(mut value: &[u8]) -> Result<usize, RedactError> {
                 .get(expansion_len(rest)?..)
                 .ok_or(RedactError::JsonBoundary)?,
             b'`' => return Err(RedactError::JsonBoundary),
+            // Process substitution nests arbitrary shell, like `$(..)`.
+            b'<' | b'>' if rest.first() == Some(&b'(') => return Err(RedactError::JsonBoundary),
             _ => rest,
         };
     }
