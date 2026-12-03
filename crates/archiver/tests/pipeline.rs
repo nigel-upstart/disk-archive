@@ -13,9 +13,10 @@ use std::sync::{
 use std::time::{Duration, UNIX_EPOCH};
 
 use disk_archive::{
-    Error,
+    BlockReason, Error,
     blocking::BlockingPool,
-    pipeline::{self, Options, Services},
+    cli::write_report,
+    pipeline::{self, Options, RetentionReason, Services},
     scanner::{Finding, ScanEngine, ScanReport},
     state::Row,
 };
@@ -659,6 +660,10 @@ fn reappearing_generation_preserves_deleted_tombstone_and_signals_namespace_conf
     assert_eq!(second.deleted, 0);
     assert_eq!(second.retained, 1);
     assert_eq!(second.namespace_conflicts, 1);
+    assert_eq!(
+        second.retention.count(RetentionReason::NamespaceConflict),
+        1
+    );
     assert_eq!(store.puts.load(Ordering::SeqCst), 1);
     assert_eq!(
         std::fs::read(&path)?,
@@ -813,6 +818,131 @@ fn startup_orphan_overbudget_stops_before_state_scan_or_remote_work()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mixed_retention_reports_only_static_reasons_without_changing_stdout()
+-> Result<(), Box<dyn std::error::Error>> {
+    let fixture = Fixture::new(4)?;
+    let blocked = fixture.root.join("0.jsonl");
+    let oversized = [fixture.root.join("1.jsonl"), fixture.root.join("2.jsonl")];
+    let clean = fixture.root.join("3.jsonl");
+    let ambiguous = concat!(
+        "-----",
+        "BEGIN PRIVATE KEY-----\n",
+        "synthetic-incomplete-pem\n"
+    );
+    tokio::fs::write(&blocked, ambiguous).await?;
+    let opts = Options {
+        workers: 2,
+        ..options()
+    };
+    for path in &oversized {
+        File::options()
+            .write(true)
+            .open(path)?
+            .set_len(opts.max_file_bytes + 1)?;
+    }
+    // Percent escaping makes this key too long without exceeding Unix path/component limits.
+    let escaped = "%".repeat(180);
+    let deep = fixture.root.join(&escaped).join(&escaped);
+    let unencodable = deep.join("synthetic-unencodable.jsonl");
+    tokio::fs::create_dir_all(deep).await?;
+    tokio::fs::write(&unencodable, b"unselected fixture").await?;
+    let mut config = fixture.config()?;
+    config.roots_jsonl = std::mem::take(&mut config.roots_all_files);
+    let store = Arc::new(fixture.store());
+    let services = fixture.services(store.clone(), Arc::new(SyntheticScanner))?;
+    let report = pipeline::run(Arc::new(config), opts, services, CancellationToken::new()).await?;
+    assert_eq!(store.puts.load(Ordering::SeqCst), 1);
+    assert!(!tokio::fs::try_exists(clean).await?);
+    assert_eq!(tokio::fs::read_to_string(blocked).await?, ambiguous);
+    for path in &oversized {
+        assert!(tokio::fs::try_exists(path).await?);
+    }
+    assert!(tokio::fs::try_exists(unencodable).await?);
+
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    write_report(&report, &mut stdout, &mut stderr)?;
+    assert_eq!(stdout, b"deleted=1 retained=4 namespace_conflicts=0\n");
+    // Exact comparison also rejects accidental paths, contents and extra diagnostic fields.
+    assert_eq!(
+        stderr,
+        b"retention: discovery=1 redaction_failed=1 budget=2\n"
+    );
+    // A supplemental diagnostic sink that cannot accept writes must not fail the run.
+    write_report(&report, std::io::sink(), &mut [] as &mut [u8])?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn incomplete_scan_and_plan_rejection_keep_their_distinct_block_reasons()
+-> Result<(), Box<dyn std::error::Error>> {
+    struct Partial;
+    impl ScanEngine for Partial {
+        fn scan(
+            &self,
+            _input: &mut dyn Read,
+            _consume: &mut dyn FnMut(Finding<'_>) -> Result<(), Error>,
+        ) -> Result<ScanReport, Error> {
+            Ok(ScanReport {
+                bytes: 0,
+                findings: 0,
+            })
+        }
+    }
+    struct InvalidLabel;
+    impl ScanEngine for InvalidLabel {
+        fn scan(
+            &self,
+            input: &mut dyn Read,
+            consume: &mut dyn FnMut(Finding<'_>) -> Result<(), Error>,
+        ) -> Result<ScanReport, Error> {
+            // Model a scanner returning a generic error when its consumer rejects a finding.
+            SyntheticScanner
+                .scan(input, &mut |finding| {
+                    consume(Finding {
+                        label: "invalid label",
+                        ..finding
+                    })
+                })
+                .map_err(|_| Error::Blocked)
+        }
+    }
+    let cases: [(Arc<dyn ScanEngine>, BlockReason); 2] = [
+        (Arc::new(Partial), BlockReason::ScanIncomplete),
+        (Arc::new(InvalidLabel), BlockReason::RedactionFailed),
+    ];
+    for (scanner, reason) in cases {
+        let fixture = Fixture::new(1)?;
+        let store = Arc::new(fixture.store());
+        let services = fixture.services(store.clone(), scanner)?;
+        let report = pipeline::run(
+            Arc::new(fixture.config()?),
+            options(),
+            services,
+            CancellationToken::new(),
+        )
+        .await?;
+        assert_eq!(report.deleted, 0);
+        assert_eq!(report.retained, 1);
+        assert_eq!(
+            report.retention.count(RetentionReason::BlockedAt(reason)),
+            1
+        );
+        assert_eq!(store.started.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.remaining()?, 1);
+        let database = fixture.work.join("state.sqlite");
+        let rows = BlockingPool::new(1)?
+            .run(&CancellationToken::new(), move || read_rows(database))
+            .await?;
+        assert_eq!(rows.len(), 1);
+        assert!(rows.iter().all(
+            |row| row.status == disk_archive::state::Status::Blocked && row.expected.is_none()
+        ));
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancellation_commit_gap_resumes_without_double_upload_or_data_loss()
 -> Result<(), Box<dyn std::error::Error>> {
     // Exhaustively cover remote cancellation boundaries, repeated with a deterministic seed.
@@ -833,6 +963,13 @@ async fn cancellation_commit_gap_resumes_without_double_upload_or_data_loss()
         .await?;
         assert!(interrupted.cancelled);
         assert_eq!(interrupted.deleted, 0);
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        assert_eq!(
+            write_report(&interrupted, &mut stdout, &mut stderr),
+            Err(Error::Cancelled)
+        );
+        assert!(stdout.is_empty() && stderr.is_empty());
         assert_eq!(fixture.remaining()?, 1);
         assert_eq!(store.manifests.load(Ordering::SeqCst), 0);
         let services = fixture.services(store.clone(), Arc::new(SyntheticScanner))?;
@@ -844,6 +981,9 @@ async fn cancellation_commit_gap_resumes_without_double_upload_or_data_loss()
         )
         .await?;
         assert_eq!(resumed.deleted, 1);
+        write_report(&resumed, &mut stdout, &mut stderr)?;
+        assert_eq!(stdout, b"deleted=1 retained=0 namespace_conflicts=0\n");
+        assert_eq!(stderr, b"");
         assert_eq!(fixture.remaining()?, 0);
         assert_eq!(store.puts.load(Ordering::SeqCst), 1);
         assert_eq!(store.manifests.load(Ordering::SeqCst), 1);
@@ -873,6 +1013,12 @@ async fn checksum_mismatch_and_source_change_never_unlink() -> Result<(), Box<dy
         .await?;
         assert_eq!(report.deleted, 0);
         assert_eq!(report.retained, 1);
+        let reason = if checksum {
+            RetentionReason::Store
+        } else {
+            RetentionReason::SourceChanged
+        };
+        assert_eq!(report.retention.count(reason), 1);
         assert_eq!(fixture.remaining()?, 1);
     }
     Ok(())
@@ -940,6 +1086,12 @@ async fn whole_output_gets_one_line_drop_fallback_then_blocks()
         assert_eq!(report.deleted, usize::from(!remain_after_fallback));
         assert_eq!(report.retained, usize::from(remain_after_fallback));
         assert_eq!(
+            report
+                .retention
+                .count(RetentionReason::BlockedAt(BlockReason::VerificationFailed)),
+            usize::from(remain_after_fallback)
+        );
+        assert_eq!(
             store.puts.load(Ordering::SeqCst),
             usize::from(!remain_after_fallback)
         );
@@ -1002,6 +1154,7 @@ async fn removed_root_retains_its_intent_without_blocking_other_roots()
     .await?;
     assert_eq!(report.deleted, 1);
     assert_eq!(report.retained, 1);
+    assert_eq!(report.retention.count(RetentionReason::OutsideRoots), 1);
     assert_eq!(report.reconciled_absent, 0);
     assert_eq!(store.puts.load(Ordering::SeqCst), 2);
     assert!(!tokio::fs::try_exists(new_root.join("fresh.jsonl")).await?);
@@ -1084,17 +1237,24 @@ async fn transient_resume_head_is_not_absence_and_changed_source_keeps_intent()
         .await?
         .cancelled
     );
-    *store.verify_fault.lock().map_err(|_| Error::Worker)? = Some(StoreError::Transport);
-    let services = fixture.services(store.clone(), Arc::new(SyntheticScanner))?;
-    let retry = pipeline::run(
-        Arc::new(fixture.config()?),
-        options(),
-        services,
-        CancellationToken::new(),
-    )
-    .await?;
-    assert_eq!(retry.deleted, 0);
-    assert_eq!(store.puts.load(Ordering::SeqCst), 1);
+    for (failure, reason) in [
+        (StoreError::Transport, RetentionReason::Store),
+        (StoreError::Credentials, RetentionReason::Credentials),
+    ] {
+        *store.verify_fault.lock().map_err(|_| Error::Worker)? = Some(failure);
+        let services = fixture.services(store.clone(), Arc::new(SyntheticScanner))?;
+        let retry = pipeline::run(
+            Arc::new(fixture.config()?),
+            options(),
+            services,
+            CancellationToken::new(),
+        )
+        .await?;
+        assert_eq!(retry.deleted, 0);
+        assert_eq!(retry.retained, 1);
+        assert_eq!(retry.retention.count(reason), 1);
+        assert_eq!(store.puts.load(Ordering::SeqCst), 1);
+    }
     let pool = BlockingPool::new(1)?;
     let database = fixture.work.join("state.sqlite");
     let previous = pool

@@ -1,83 +1,35 @@
-//! Escape-atom alignment for value-based replacement of escape-bearing needles.
+//! Escape-atom alignment for every actual value-based replacement needle.
 //!
-//! Literal replacement rewrites every occurrence of a needle in a line. For a
-//! needle containing `\` or `%`, an occurrence elsewhere in the file can start
-//! or end inside a JSON (`\X`, `\uXXXX`) or percent (`%XX`) escape and leave
-//! an invalid escape behind that a secret-only verification scan accepts.
-use zeroize::Zeroizing;
+//! Any occurrence that starts or ends inside a JSON (`\X`, `\uXXXX`) or
+//! percent (`%XX`) escape is rejected. This deliberately blocks even when
+//! another overlapping needle might replace the containing bytes first: the
+//! guard does not reproduce the kernel's sequential selection algorithm.
 
 use super::RedactError;
+use disk_archive_verified::needles::NeedleSet;
 
 const JSON: u8 = 1;
 const PERCENT: u8 = 2;
 
-/// Escape-bearing needle forms: the raw value and its JSON-escaped spelling.
-pub(super) struct EscapeGuard(Vec<Zeroizing<Vec<u8>>>);
-
-impl EscapeGuard {
-    pub(super) fn new<'a>(raws: impl IntoIterator<Item = &'a str>) -> Self {
-        let mut forms = Vec::new();
-        for raw in raws {
-            // The kernel ignores values shorter than six scalars.
-            if raw.chars().take(6).count() < 6 || !raw.bytes().any(|b| b == b'\\' || b == b'%') {
-                continue;
-            }
-            forms.push(Zeroizing::new(raw.as_bytes().to_vec()));
-            let mut escaped = Zeroizing::new(Vec::with_capacity(raw.len().saturating_mul(2)));
-            for byte in raw.bytes() {
-                if matches!(byte, b'\\' | b'"') {
-                    escaped.push(b'\\');
-                }
-                escaped.push(byte);
-            }
-            if escaped.as_slice() != raw.as_bytes() {
-                forms.push(escaped);
-            }
-        }
-        Self(forms)
+/// Check every actual kernel form, including overlapping matches, without
+/// collecting occurrence lists. Search work is bounded before each scan.
+///
+/// # Errors
+/// `EscapeBoundary` if a match splits an escape atom; `Budget` if the
+/// bounded search cannot prove alignment.
+pub(super) fn check(line: &[u8], needles: &NeedleSet, max_work: usize) -> Result<(), RedactError> {
+    if !line.iter().any(|b| *b == b'\\' || *b == b'%') {
+        return Ok(());
     }
-
-    /// Every occurrence, overlapping ones included, must start and end on an
-    /// atom boundary under both the JSON and percent grammars, unless an
-    /// aligned occurrence of a longer form contains it: replacement runs
-    /// longest-first, so the longer form removes it first.
-    ///
-    /// # Errors
-    /// `EscapeBoundary` if any reachable occurrence would split an escape atom.
-    pub(super) fn check(&self, line: &[u8]) -> Result<(), RedactError> {
-        if self.0.is_empty() || !line.iter().any(|b| *b == b'\\' || *b == b'%') {
-            return Ok(());
-        }
-        let marks = boundaries(line);
-        let aligned = |at: usize| marks.get(at).is_some_and(|mark| *mark == JSON | PERCENT);
-        let mut safe = Vec::new();
-        let mut split = Vec::new();
-        for form in &self.0 {
-            let mut at = 0;
-            while let Some(found) = line.get(at..).and_then(|rest| {
-                rest.windows(form.len())
-                    .position(|window| window == form.as_slice())
-            }) {
-                let start = at + found;
-                let end = start + form.len();
-                if aligned(start) && aligned(end) {
-                    safe.push(start..end);
-                } else {
-                    split.push(start..end);
-                }
-                at = start + 1;
-            }
-        }
-        let covered = |inner: &std::ops::Range<usize>| {
-            safe.iter().any(|outer| {
-                outer.len() > inner.len() && outer.start <= inner.start && inner.end <= outer.end
-            })
-        };
-        if split.iter().all(covered) {
-            Ok(())
-        } else {
-            Err(RedactError::EscapeBoundary)
-        }
+    let marks = boundaries(line);
+    let aligned = |at: usize| marks.get(at).is_some_and(|mark| *mark == JSON | PERCENT);
+    if needles
+        .visit_occurrences_bounded(line, max_work, |start, end| aligned(start) && aligned(end))
+        .map_err(|_| RedactError::Budget)?
+    {
+        Ok(())
+    } else {
+        Err(RedactError::EscapeBoundary)
     }
 }
 
@@ -143,54 +95,92 @@ fn boundaries(line: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use disk_archive_verified::needles::FindingRaw;
 
-    #[test]
-    fn escape_bearing_needles_must_align_with_atoms() {
-        let guard = EscapeGuard::new([
-            r"\u0064emo_abcd1234efgh5678",
-            "demo_abcd1234efgh%35%36%37%38",
-        ]);
-        for safe in [
-            &br#"{"v":"\u0064emo_abcd1234efgh5678"}"#[..],
-            br#"{"v":"\\\\u0064emo_abcd1234efgh5678"}"#,
-            br#"{"v":"\\u0064emo_abcd1234efgh5678"}"#,
-            br#"{"v":"demo_abcd1234efgh%35%36%37%38"}"#,
-            b"no escapes here",
-        ] {
-            assert_eq!(guard.check(safe), Ok(()));
-        }
-        for split in [
-            &br#"{"v":"\\\u0064emo_abcd1234efgh5678"}"#[..],
-            br#"{"v":"\u006demo_abcd1234efgh%35%36%37%38"}"#,
-            br#"{"v":"%6demo_abcd1234efgh%35%36%37%38"}"#,
-        ] {
-            assert_eq!(guard.check(split), Err(RedactError::EscapeBoundary));
-        }
+    fn check(raws: &[&str], line: &[u8], max_work: usize) -> Result<(), RedactError> {
+        let findings = raws
+            .iter()
+            .map(|raw| FindingRaw {
+                label: "fixture",
+                raw,
+            })
+            .collect::<Vec<_>>();
+        let needles = NeedleSet::from_findings(&findings).map_err(|_| RedactError::Invalid)?;
+        super::check(line, &needles, max_work)
     }
 
     #[test]
-    fn plain_literals_and_short_values_are_not_guarded() {
-        let guard = EscapeGuard::new(["demo_abcd1234efgh5678", "a%b"]);
-        assert_eq!(guard.0.len(), 0);
+    fn escape_bearing_needles_must_align_with_atoms() {
         assert_eq!(
-            guard.check(br#"{"v":"\u006demo_abcd1234efgh5678"}"#),
+            check(
+                &[r"\u0064emo_abcd1234efgh5678"],
+                br#"{"v":"\u0064emo_abcd1234efgh5678"}"#,
+                10_000,
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            check(
+                &[r"\u0064emo_abcd1234efgh5678"],
+                br#"{"v":"\\u0064emo_abcd1234efgh5678"}"#,
+                10_000,
+            ),
+            Err(RedactError::EscapeBoundary)
+        );
+    }
+
+    #[test]
+    fn derived_unicode_and_plain_needles_cannot_split_escape_atoms() {
+        assert_eq!(
+            check(&["é%aaaa"], br#"{"v":"\\u00e9%aaaa"}"#, 10_000,),
+            Err(RedactError::EscapeBoundary)
+        );
+        assert_eq!(
+            check(&["u0064emo"], br#"{"v":"\u0064emo"}"#, 10_000,),
+            Err(RedactError::EscapeBoundary)
+        );
+    }
+
+    #[test]
+    fn overlapping_occurrences_are_rejected_without_coverage_guessing() {
+        let repeated = r"\u0064".repeat(4);
+        assert_eq!(
+            check(
+                &[&repeated, r"4\u0064\u0064"],
+                br#"{"v":"\u0064\u0064\u0064\u0064\u0064\u0064\u0064"}"#,
+                100_000,
+            ),
+            Err(RedactError::EscapeBoundary)
+        );
+    }
+
+    #[test]
+    fn overlapping_search_work_is_bounded() {
+        let line = vec![b'%'; 1_048_576];
+        assert_eq!(check(&["%%%%%%"], &line, 64), Err(RedactError::Budget));
+    }
+
+    #[test]
+    fn invalid_json_escapes_are_not_atoms() {
+        assert_eq!(
+            check(
+                &[r"keys\demo_abcd1234"],
+                br"C:\keys\demo_abcd1234\x",
+                10_000
+            ),
             Ok(())
         );
     }
 
     #[test]
-    fn invalid_json_escapes_are_not_atoms() {
-        let guard = EscapeGuard::new([r"keys\demo_abcd1234"]);
-        assert_eq!(guard.check(br"C:\keys\demo_abcd1234\x"), Ok(()));
-    }
-
-    #[test]
     fn surrogate_pairs_are_one_atom() {
-        let guard = EscapeGuard::new([r"\ude00 trailing"]);
         assert_eq!(
-            guard.check(br"x \ud83d\ude00 trailing"),
+            check(&[r"\ude00 trailing"], br"x \ud83d\ude00 trailing", 10_000),
             Err(RedactError::EscapeBoundary)
         );
-        assert_eq!(guard.check(br"x \ude00 trailing"), Ok(()));
+        assert_eq!(
+            check(&[r"\ude00 trailing"], br"x \ude00 trailing", 10_000),
+            Ok(())
+        );
     }
 }

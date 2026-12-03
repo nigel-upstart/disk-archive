@@ -143,13 +143,13 @@ an invalid escape that a secret-only verification scan would accept. The check
 is charged to the carrier decode budget.
 
 Other records can contain the same spelling where no rule fires, so the scanner
-check alone cannot protect the whole file. Core redaction therefore applies the
-same rule to every line before replacement, for every needle containing `\` or
-`%` (raw and JSON-escaped forms): an occurrence that starts or ends inside a
-valid JSON escape or a `%XX` atom, and is not contained in an aligned occurrence
-of a longer form that longest-first replacement removes first, fails with
-`RedactError::EscapeBoundary`. The archiver maps it, like every redaction
-error, to a blocked file. Plain literals without `\` or `%` are unchanged.
+check alone cannot protect the whole file. Core redaction checks every actual
+literal-kernel needle on every line before replacement, including JSON/control
+escapes and line pieces. Any occurrence that starts or ends inside a valid JSON
+escape or `%XX` atom fails with `RedactError::EscapeBoundary`; the guard does
+not guess which overlapping form the replacement kernel will select. Search
+work has a per-line ceiling; exhaustion fails with `RedactError::Budget`. The
+archiver maps either error, like every redaction error, to a blocked file.
 
 A decoded full match touching a carrier edge blocks, as for raw matches: the
 edge may supply a `^`, `\A` or word boundary that the full input lacks. Each

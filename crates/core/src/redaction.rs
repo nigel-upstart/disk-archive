@@ -203,7 +203,6 @@ impl PlanBuilder {
             .collect();
         let needles =
             needles::NeedleSet::from_findings(&borrowed).map_err(|_| RedactError::Invalid)?;
-        let escapes = escapes::EscapeGuard::new(self.findings.iter().map(|f| f.raw.as_str()));
         Ok(RedactionPlan {
             limits: self.limits,
             // Initial copy + one output rebuild per actual needle. Using the
@@ -217,7 +216,6 @@ impl PlanBuilder {
                         .ok_or(RedactError::Budget)?,
             ),
             needles,
-            escapes,
             drops,
             env: ENV.as_ref().map_err(|e| *e)?,
         })
@@ -229,7 +227,6 @@ pub struct RedactionPlan {
     limits: Limits,
     literal_output_limit: usize,
     needles: needles::NeedleSet,
-    escapes: escapes::EscapeGuard,
     drops: BTreeSet<u64>,
     env: &'static Regex,
 }
@@ -300,7 +297,7 @@ impl RedactionPlan {
 
     fn transform(&self, line: &[u8]) -> Result<(Vec<u8>, u64), RedactError> {
         // Check original bytes: replacement must not split an escape atom.
-        self.escapes.check(line)?;
+        escapes::check(line, &self.needles, self.limits.max_literal_copy_bytes)?;
         let (line, count) =
             needles::replace_all_bounded(line, &self.needles, self.literal_output_limit)
                 .map_err(|_| RedactError::Budget)?;

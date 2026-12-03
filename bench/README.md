@@ -97,9 +97,11 @@ success path. This audit has not been executed yet.
 live bytes in invocation-created production snapshot/rewrite/staging/gzip temporaries,
 not physical blocks, quota reservations, persistent SQLite/WAL/state, corpus/mock
 fixtures or preexisting orphan spools. Its ceiling is the reviewed
-baseline's `resource_ceilings.peak_temp_bytes`, or that baseline's recorded peak if
-no separate envelope was approved. Lower peaks pass and never auto-tighten the
-ceiling. A confirmation run may have a different peak within the envelope; a peak
+baseline's `resource_ceilings.peak_temp_bytes` when present. Otherwise it is that
+baseline's recorded peak plus the policy's `[resources.peak_temp_bytes] tolerance`
+(10%, issue #52), until #47 reviews a static envelope. A reviewed ceiling always wins,
+even when it is tighter, so policy never raises a reviewed envelope. The decision
+records `ceiling_source`. Lower peaks pass and never auto-tighten the ceiling. A confirmation run may have a different peak within the envelope; a peak
 above it still fails. Confirmation must preserve true semantic counters.
 
 ## Comparison and bootstrap safety
@@ -108,7 +110,37 @@ A statistical regression needs the seeded 95% bootstrap interval of the new medi
 entirely above the tolerance-adjusted old median, then one confirming rerun. The
 comparison CLI exits **75** while confirmation is required, never success. Instruction
 and cache regressions never rerun. Policy controls bounded bootstrap rounds and
-minimum sample count. Tolerances remain provisional until the hosted noise study.
+minimum sample count.
+
+### Metric classes (issue #52)
+
+Tolerances come from the ten-run unchanged-source study in
+[the baseline review](../docs/perf-baseline-review.md). A metric is *advisory* when its
+policy `kind` is `advisory` (sampled) or it sets `gate = "advisory"` (any kind). Advisory
+metrics stay in reports and decisions (`advisory-regressed`, `gated=false`) but never
+fail a check or request a refresh. "Spread" is (max − min) / min of the run medians.
+
+| Class | Metrics | Rule | Why |
+| --- | --- | --- | --- |
+| Hard gate | `process_spawns` | Exactly 0, always | Zero-process invariant with an active strace canary |
+| Hard gate | `requests`, `bytes_uploaded` | Exact match per slot and byte | Identical on unchanged source; a 26-byte shift in #42 was a real change |
+| Hard gate | `redaction.Ir` | +2% | 0.00% spread across ten runs and three CPU models |
+| Hard gate | `gzip_sha256.Ir` | +1% | 0.00% spread across ten runs and three CPU models |
+| Hard gate | `redaction` cache events (`I1mr`, `D1mr`, `D1mw`, `ILmr`, `DLmr`, `DLmw`) | +2% | At most 0.03% spread |
+| Hard gate | `gzip_sha256` cache events (same six) | +5% | 0.00% spread; headroom for harmless code-layout changes. Small counters (`DLmr` is 23) fail on their second extra miss |
+| Guardrail | `scanner.Ir` | +3% | Two clusters ~0.66% apart on unchanged source |
+| Guardrail | `wall`, `cpu_total` | +10%, same CPU/nproc only, one confirming rerun | ~1–1.5% same-CPU spread; ~36–38% across CPU models |
+| Guardrail | `peak_rss_bytes` | +10%, same CPU/nproc only, one confirming rerun | 0.90% spread; the ~6% higher RSS of pre-#42 code is below this threshold and is not flagged |
+| Guardrail | `peak_temp_bytes` | Recorded peak +10%, or a reviewed ceiling | ~1.7% spread (8,388,601–8,528,375) from two-worker overlap |
+| Advisory | `cpu_user`, `cpu_system` | Reported only | `cpu_total` is the gated sum; `cpu_system` spread 82% at ~0.2 s |
+| Advisory | `voluntary_context_switches`, `involuntary_context_switches` | Reported only | Host scheduling and thread wakeups (4% and 20% spread) |
+| Advisory | `scanner` cache events (same six) | Reported only | Up to ~18% on the same binary and CPU until #46 establishes determinism |
+
+Guardrails fail when exceeded; they are coarse, not warn-only. Statistical guardrails
+follow the bootstrap and confirmation rule above. `bench/policy.toml` is the source of
+truth for every threshold in this table. `bench/test_calibration.py` runs seeded
+changes of the committed candidate through this policy and reads each threshold from
+it. The thresholds come from a ten-run sample and do not guarantee that future runs never false-fail.
 
 CPU time is gated as `cpu_total` (user + system, per issue #7). The `cpu_user` and
 `cpu_system` components are kind `advisory`: sampled and reported (`advisory-regressed`

@@ -180,6 +180,57 @@ impl NeedleSet {
         Ok(Self(entries))
     }
 
+    /// Visit every overlapping occurrence of each actual replacement needle,
+    /// bounding search work before invoking the visitor. The visitor receives
+    /// source byte ranges only; needle contents remain owned by this set.
+    ///
+    /// Returns `Ok(false)` when the visitor rejects a range and `Err` when the
+    /// search-work budget is exhausted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RedactionLimit`] when a needle is empty, arithmetic overflows,
+    /// or scanning the line would exceed `max_work`.
+    pub fn visit_occurrences_bounded(
+        &self,
+        line: &[u8],
+        max_work: usize,
+        mut visit: impl FnMut(usize, usize) -> bool,
+    ) -> Result<bool, RedactionLimit> {
+        let mut work = 0_usize;
+        for (needle, _) in &self.0 {
+            if needle.is_empty() {
+                return Err(RedactionLimit);
+            }
+            let mut at = 0_usize;
+            loop {
+                let rest = line.get(at..).ok_or(RedactionLimit)?;
+                let windows = rest
+                    .len()
+                    .checked_sub(needle.len())
+                    .map_or(0, |count| count.saturating_add(1));
+                let scan_work = windows.checked_mul(needle.len()).ok_or(RedactionLimit)?;
+                work = work.checked_add(scan_work).ok_or(RedactionLimit)?;
+                if work > max_work {
+                    return Err(RedactionLimit);
+                }
+                let Some(found) = rest
+                    .windows(needle.len())
+                    .position(|window| window == needle)
+                else {
+                    break;
+                };
+                let start = at.checked_add(found).ok_or(RedactionLimit)?;
+                let end = start.checked_add(needle.len()).ok_or(RedactionLimit)?;
+                if !visit(start, end) {
+                    return Ok(false);
+                }
+                at = start.checked_add(1).ok_or(RedactionLimit)?;
+            }
+        }
+        Ok(true)
+    }
+
     /// Whether any supplied literal needle remains.
     #[must_use]
     // LINT-JUSTIFICATION: Verus proves this index remains below the owned needle count.
@@ -334,6 +385,28 @@ mod tests {
         assert_eq!(replace_all(b"abcdefghijkl", &set).0, b"[REDACTED-first]");
         assert_eq!(replace_all(b"short", &set).1, 0);
         assert!(set.occurs_in(b"mnopqrstuvwx"));
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_occurrence_visits_include_overlaps_and_stop_on_budget() -> Result<(), NeedleError> {
+        let set = NeedleSet::from_findings(&[FindingRaw {
+            label: "test",
+            raw: "%%%%%%",
+        }])?;
+        let mut ranges = Vec::new();
+        assert_eq!(
+            set.visit_occurrences_bounded(b"%%%%%%%%", 100, |start, end| {
+                ranges.push((start, end));
+                true
+            }),
+            Ok(true)
+        );
+        assert_eq!(ranges, [(0, 6), (1, 7), (2, 8)]);
+        assert_eq!(
+            set.visit_occurrences_bounded(&vec![b'%'; 1_048_576], 64, |_, _| true),
+            Err(RedactionLimit)
+        );
         Ok(())
     }
 }
