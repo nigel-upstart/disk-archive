@@ -50,6 +50,36 @@ fn env_redaction_preserves_raw_json_outside_values() -> TestResult {
             r#"{"log":"AUTH=[REDACTED] keep"}"#,
             1,
         ),
+        (
+            r#"{"log":"\"AUTH=first second\" tail"}"#,
+            r#"{"log":"\"AUTH=[REDACTED]\" tail"}"#,
+            1,
+        ),
+        (
+            r#"{"log":"\"API_TOKEN=example\" stays quoted"}"#,
+            r#"{"log":"\"API_TOKEN=[REDACTED]\" stays quoted"}"#,
+            1,
+        ),
+        (
+            r#"{"log":"run 'x AUTH=one \"two\" three' now"}"#,
+            r#"{"log":"run 'x AUTH=[REDACTED]' now"}"#,
+            1,
+        ),
+        (
+            r#"{"log":"x'AUTH=one two' tail"}"#,
+            r#"{"log":"x'AUTH=[REDACTED]' tail"}"#,
+            1,
+        ),
+        (
+            r#"{"log":"don't set AUTH=dummy keep"}"#,
+            r#"{"log":"don't set AUTH=[REDACTED] keep"}"#,
+            1,
+        ),
+        (
+            r#"{"log":"AUTH=${DUMMY_VAR}x keep"}"#,
+            r#"{"log":"AUTH=[REDACTED] keep"}"#,
+            1,
+        ),
     ] {
         for newline in ["", "\n", "\r\n"] {
             let input = format!("{{\"before\":true}}\n{before}{newline}");
@@ -82,8 +112,14 @@ fn ambiguous_env_boundary_or_member_name_fails_closed() -> TestResult {
     for input in [
         r#"{"log":"API_TOKEN=\"no closing quote", "keep":true}"#,
         r#"{"log":"API_TOKEN=\"first\nsecond\" tail"}"#,
-        r#"{"log":"\"API_TOKEN=example\" stays quoted"}"#,
         r#"{"log":"AUTH=word\"no close"}"#,
+        r#"{"log":"\"AUTH=enclosing quote never closes"}"#,
+        r#"{"log":"x'AUTH=enclosing quote never closes"}"#,
+        r#"{"log":"AUTH=$'first\\'second secret'"}"#,
+        r#"{"log":"AUTH=$(printf 'one two')"}"#,
+        r#"{"log":"AUTH=\"$(printf \"one two\")\" tail"}"#,
+        r#"{"log":"AUTH=`printf 'one two'` tail"}"#,
+        r#"{"log":"AUTH=${DUMMY:-one two} tail"}"#,
         r#"{"log":"AUTH=word\\"}"#,
         r#"{"log":"AUTH=word\\\nnext"}"#,
         r#"{"API_TOKEN=example":1,"API_TOKEN=[REDACTED]":2}"#,
@@ -104,6 +140,13 @@ fn json_guard_blocks_invalid_literal_and_whole_line_rewrites() -> TestResult {
     for (input, raw, drops) in [
         (r#"{"keep":true,"id":123456}"#, Some("123456"), vec![]),
         (r#"{"keep":"\ud83d\ude00"}"#, Some(r"\ude00"), vec![]),
+        (
+            r#"{"v":"demo_abcd1234\u0041 tail"}"#,
+            Some(r"demo_abcd1234\"),
+            vec![],
+        ),
+        (r#"{"v":"x\u0041 tail"}"#, Some("u0041 tail"), vec![]),
+        (r#"{"v":"x\u0041 tail"}"#, Some("041 tail"), vec![]),
         (
             r#"{"secret":1,"[REDACTED-synthetic]":2}"#,
             Some("secret"),
@@ -167,5 +210,42 @@ fn json_env_marker_growth_is_bounded() -> TestResult {
         Err(RedactError::Budget)
     );
     assert_eq!(out, [] as [u8; 0]);
+    Ok(())
+}
+
+#[test]
+fn literal_edits_keep_escape_atoms_and_record_boundaries() -> TestResult {
+    for (raw, input, expected) in [
+        (
+            "demo_abcd1234",
+            r#"{"v":"demo_abcd1234\u0041 tail"}"#,
+            Ok(r#"{"v":"[REDACTED-synthetic]\u0041 tail"}"#),
+        ),
+        (
+            "abcdef",
+            "abcdef\n{\"keep\":true}\n",
+            Ok("[REDACTED-synthetic]\n{\"keep\":true}\n"),
+        ),
+        (
+            "abcdef\n",
+            "abcdef\n{\"keep\":true}\n",
+            Err(RedactError::JsonBoundary),
+        ),
+    ] {
+        let mut builder = PlanBuilder::new(Limits::default()).map_err(|_| "limits")?;
+        builder
+            .push(&FindingRaw {
+                label: "synthetic",
+                raw,
+            })
+            .map_err(|_| "finding")?;
+        let plan = builder.finish([]).map_err(|_| "plan")?;
+        let mut out = Vec::new();
+        // Callers discard partial output on error, so only success output is compared.
+        match (plan.redact(input.as_bytes(), &mut out), expected) {
+            (Ok(_), Ok(after)) => assert_eq!(out, after.as_bytes()),
+            (result, expected) => assert_eq!(result.map(|_| ()), expected.map(|_| ())),
+        }
+    }
     Ok(())
 }

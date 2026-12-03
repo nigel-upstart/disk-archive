@@ -259,6 +259,9 @@ impl RedactionPlan {
         let mut line = Zeroizing::new(Vec::new());
         let mut pem = pem::BoundedPem::new(self.limits);
         let mut report = Report::default();
+        // Literal edits can remove a line's LF. A JSON record emitted after such
+        // a prefix would join the previous record instead of starting its own.
+        let mut open_line = false;
         while read_line(&mut reader, &mut line, self.limits.max_line_bytes)? {
             report.lines = report.lines.checked_add(1).ok_or(RedactError::Budget)?;
             let drop_line = self.drops.contains(&report.lines);
@@ -289,10 +292,14 @@ impl RedactionPlan {
                 return Err(RedactError::Budget);
             }
             if is_json
-                && guarded_bytes.as_slice() != line.as_slice()
-                && !json::is_record(&guarded_bytes)?
+                && (open_line
+                    || guarded_bytes.as_slice() != line.as_slice()
+                        && !json::is_record(&guarded_bytes)?)
             {
                 return Err(RedactError::JsonBoundary);
+            }
+            if let Some(&last) = guarded_bytes.last() {
+                open_line = last != b'\n';
             }
             report.replacements = report
                 .replacements
@@ -317,9 +324,24 @@ impl RedactionPlan {
         original: &[u8],
         is_json: bool,
     ) -> Result<(Vec<u8>, u64), RedactError> {
-        let (line, count) =
+        let (line, count) = if is_json {
+            // A literal edit must not leave a partial escape atom, such as the
+            // `u0041` tail of `\u0041`, that still parses as different text.
+            let forbidden = json::forbidden_cuts(line)?;
+            needles::replace_all_bounded_aligned(
+                line,
+                &self.needles,
+                self.literal_output_limit,
+                &forbidden,
+            )
+            .map_err(|err| match err {
+                needles::AlignedError::Limit => RedactError::Budget,
+                needles::AlignedError::Split => RedactError::JsonBoundary,
+            })?
+        } else {
             needles::replace_all_bounded(line, &self.needles, self.literal_output_limit)
-                .map_err(|_| RedactError::Budget)?;
+                .map_err(|_| RedactError::Budget)?
+        };
         let line = Zeroizing::new(line);
         let count = u64::try_from(count).map_err(|_| RedactError::Budget)?;
         let (line, n) = if is_json {

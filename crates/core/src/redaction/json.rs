@@ -53,6 +53,39 @@ pub(super) fn require_same_structure(original: &[u8], rewritten: &[u8]) -> Resul
     }
 }
 
+/// Mark cuts strictly inside string escape atoms, such as `\\u0041` or a
+/// surrogate pair. Literal replacement endpoints there are ambiguous.
+pub(super) fn forbidden_cuts(line: &[u8]) -> Result<Vec<bool>, RedactError> {
+    let mut forbidden = Vec::new();
+    forbidden
+        .try_reserve_exact(line.len())
+        .map_err(|_| RedactError::Budget)?;
+    forbidden.resize(line.len(), false);
+    if !line.contains(&b'\\') {
+        return Ok(forbidden);
+    }
+    let mut strings = Strings::new(line);
+    while let Some((span, _)) = strings.next_string()? {
+        let mut at = span.start;
+        while at < span.end {
+            let tail = line.get(at..span.end).ok_or(RedactError::JsonBoundary)?;
+            let len = if tail.first() == Some(&b'\\') {
+                escape(tail)?.0
+            } else {
+                1
+            };
+            for cut in forbidden
+                .get_mut(at + 1..at + len)
+                .ok_or(RedactError::JsonBoundary)?
+            {
+                *cut = true;
+            }
+            at += len;
+        }
+    }
+    Ok(forbidden)
+}
+
 pub(super) fn redact_env(line: &[u8], limit: usize) -> Result<(Vec<u8>, u64), RedactError> {
     let mut out = Zeroizing::new(Vec::new());
     let mut copied = 0;
@@ -79,9 +112,16 @@ pub(super) fn redact_env(line: &[u8], limit: usize) -> Result<(Vec<u8>, u64), Re
                 decoded: 0,
             };
             let mut next = 0;
+            let mut quotes = QuoteState::default();
             while let Some(name) = assignment.find_at(text, next) {
+                quotes.advance(text, next, name.start())?;
                 let value = text.get(name.end()..).ok_or(RedactError::JsonBoundary)?;
-                let len = value_len(value)?;
+                let len = match quotes.open {
+                    // `"AUTH=first second"`: the enclosing quote bounds the value,
+                    // and its closing quote stays in place.
+                    Some(quote) => quoted_len(quote, value)? - 1,
+                    None => value_len(value)?,
+                };
                 next = name.end() + len;
                 if len == 0 {
                     continue;
@@ -120,6 +160,41 @@ fn may_contain_assignment(bytes: &[u8]) -> bool {
     bytes.contains(&b'=') || bytes.windows(2).any(|w| w == b"\\u")
 }
 
+/// Shell quote context from the start of a decoded string to an assignment
+/// name. Values are skipped: they are balanced or enclosed by `open`.
+#[derive(Default)]
+struct QuoteState {
+    open: Option<u8>,
+}
+
+impl QuoteState {
+    fn advance(&mut self, text: &[u8], from: usize, to: usize) -> Result<(), RedactError> {
+        let mut at = from;
+        while at < to {
+            let byte = *text.get(at).ok_or(RedactError::JsonBoundary)?;
+            match (self.open, byte) {
+                (Some(b'"') | None, b'\\') => at += 1,
+                (None, b'"') => self.open = Some(b'"'),
+                // Prose apostrophes (`don't`) are not shell quotes, but one that
+                // touches the name (`x'AUTH=..'`) may enclose the value.
+                (None, b'\'') if at + 1 == to || !is_apostrophe(text, at) => {
+                    self.open = Some(b'\'');
+                }
+                (Some(quote), _) if byte == quote => self.open = None,
+                _ => {}
+            }
+            at += 1;
+        }
+        Ok(())
+    }
+}
+
+fn is_apostrophe(text: &[u8], at: usize) -> bool {
+    let before = at.checked_sub(1).and_then(|i| text.get(i));
+    let after = text.get(at + 1);
+    before.is_some_and(u8::is_ascii_alphanumeric) && after.is_some_and(u8::is_ascii_alphanumeric)
+}
+
 // A value may mix adjacent bare and quoted fragments. Only unquoted,
 // unescaped whitespace ends it. This is not a shell parser: ambiguous
 // quote/escape boundaries block rather than emitting a partial replacement.
@@ -135,6 +210,10 @@ fn value_len(mut value: &[u8]) -> Result<usize, RedactError> {
                 _ => return Err(RedactError::JsonBoundary),
             },
             b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c => break,
+            b'$' => rest
+                .get(expansion_len(rest)?..)
+                .ok_or(RedactError::JsonBoundary)?,
+            b'`' => return Err(RedactError::JsonBoundary),
             _ => rest,
         };
     }
@@ -150,9 +229,31 @@ fn quoted_len(quote: u8, body: &[u8]) -> Result<usize, RedactError> {
         if !escaped && byte == quote {
             return Ok(i + 1);
         }
+        // Double quotes still expand nested substitutions, whose own quotes
+        // would end this scan early. Single quotes are literal.
+        if quote == b'"' && !escaped && (byte == b'`' || body.get(i..i + 2) == Some(b"$(")) {
+            return Err(RedactError::JsonBoundary);
+        }
         escaped = !escaped && quote == b'"' && byte == b'\\';
     }
     Err(RedactError::JsonBoundary)
+}
+
+// Unquoted `$` forms. ANSI-C quoting (`$'..'`) has its own escapes and command
+// substitution nests arbitrary shell, so neither boundary is parsed here.
+// Parameter expansion is accepted only without spaces, quotes or nesting.
+fn expansion_len(rest: &[u8]) -> Result<usize, RedactError> {
+    match rest.first() {
+        Some(b'\'' | b'(') => Err(RedactError::JsonBoundary),
+        Some(b'{') => rest
+            .iter()
+            .skip(1)
+            .position(|&b| b == b'}' || b.is_ascii_whitespace() || b"'\"`$\\{".contains(&b))
+            .filter(|&end| end > 0 && rest.get(end + 1) == Some(&b'}'))
+            .map(|end| end + 2)
+            .ok_or(RedactError::JsonBoundary),
+        _ => Ok(0),
+    }
 }
 
 /// Walk string interiors without allocating an offset table or decoded tree.

@@ -87,27 +87,108 @@ pub fn replace_all_bounded(
     needles: &NeedleSet,
     max_bytes: usize,
 ) -> Result<(Vec<u8>, usize), RedactionLimit> {
+    replace_passes(line, needles, max_bytes, None).map_err(|_| RedactionLimit)
+}
+
+/// Why an atom-aligned replacement produced no output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlignedError {
+    /// Same failure as [`replace_all_bounded`].
+    Limit,
+    /// A match started or ended at a forbidden cut of the original line.
+    Split,
+}
+
+/// [`replace_all_bounded`] with identical output, except that any match whose start or
+/// end index is forbidden in the original line fails instead of editing. `forbidden[i]`
+/// forbids a cut immediately before original byte `i`; the line end is always allowed and
+/// marker bytes are unconstrained. Callers use this to keep encoded atoms intact.
+///
+/// # Errors
+/// [`AlignedError::Limit`] as for [`replace_all_bounded`]; [`AlignedError::Split`] when a
+/// mask has the wrong length or any pass would cut a forbidden index.
+pub fn replace_all_bounded_aligned(
+    line: &[u8],
+    needles: &NeedleSet,
+    max_bytes: usize,
+    forbidden: &[bool],
+) -> Result<(Vec<u8>, usize), AlignedError> {
+    if forbidden.len() != line.len() {
+        return Err(AlignedError::Split);
+    }
+    replace_passes(line, needles, max_bytes, Some(forbidden))
+}
+
+// Track the cut mask through every sequential pass so later needles cannot split an
+// atom that survived earlier passes. Marker bytes come from the kernel, not the line.
+fn replace_passes(
+    line: &[u8],
+    needles: &NeedleSet,
+    max_bytes: usize,
+    forbidden: Option<&[bool]>,
+) -> Result<(Vec<u8>, usize), AlignedError> {
+    let limit = |_| AlignedError::Limit;
     let mut output = WipeBuffer(Vec::new());
-    append_bounded(&mut output.0, line, max_bytes)?;
+    append_bounded(&mut output.0, line, max_bytes).map_err(limit)?;
+    let mut mask = match forbidden {
+        Some(forbidden) => Some(copy_mask(forbidden)?),
+        None => None,
+    };
     let mut count = 0_usize;
     for (needle, replacement) in &needles.0 {
         let mut rest = output.0.as_slice();
+        let mut offset = 0_usize;
         let mut next = WipeBuffer(Vec::new());
+        let mut next_mask = Vec::new();
         while let Some(pos) = rest
             .windows(needle.len())
             .position(|window| window == needle)
         {
-            let head = rest.get(..pos).ok_or(RedactionLimit)?;
-            let tail = rest.get(pos + needle.len()..).ok_or(RedactionLimit)?;
-            append_bounded(&mut next.0, head, max_bytes)?;
-            append_bounded(&mut next.0, replacement, max_bytes)?;
+            let head = rest.get(..pos).ok_or(AlignedError::Limit)?;
+            let tail = rest.get(pos + needle.len()..).ok_or(AlignedError::Limit)?;
+            let start = offset + pos;
+            if let Some(mask) = &mask
+                && (mask.get(start) != Some(&false)
+                    || mask.get(start + needle.len()).is_some_and(|&cut| cut))
+            {
+                return Err(AlignedError::Split);
+            }
+            append_bounded(&mut next.0, head, max_bytes).map_err(limit)?;
+            append_bounded(&mut next.0, replacement, max_bytes).map_err(limit)?;
+            if let Some(mask) = &mask {
+                // Output bounds were checked above; the mask mirrors that length.
+                extend_mask(&mut next_mask, mask.get(offset..start))?;
+                next_mask
+                    .try_reserve_exact(replacement.len())
+                    .map_err(|_| AlignedError::Limit)?;
+                next_mask.resize(next_mask.len() + replacement.len(), false);
+            }
             rest = tail;
+            offset += pos + needle.len();
             count = count.saturating_add(1);
         }
-        append_bounded(&mut next.0, rest, max_bytes)?;
+        append_bounded(&mut next.0, rest, max_bytes).map_err(limit)?;
         output = next;
+        if let Some(mask) = &mut mask {
+            extend_mask(&mut next_mask, mask.get(offset..))?;
+            *mask = next_mask;
+        }
     }
     Ok((std::mem::take(&mut output.0), count))
+}
+
+fn copy_mask(mask: &[bool]) -> Result<Vec<bool>, AlignedError> {
+    let mut copy = Vec::new();
+    extend_mask(&mut copy, Some(mask))?;
+    Ok(copy)
+}
+
+fn extend_mask(mask: &mut Vec<bool>, bytes: Option<&[bool]>) -> Result<(), AlignedError> {
+    let bytes = bytes.ok_or(AlignedError::Limit)?;
+    mask.try_reserve_exact(bytes.len())
+        .map_err(|_| AlignedError::Limit)?;
+    mask.extend_from_slice(bytes);
+    Ok(())
 }
 
 fn json_escaped(raw: &str) -> Vec<u8> {
@@ -312,6 +393,43 @@ mod tests {
         let mut bytes = Vec::new();
         assert_eq!(append_bounded(&mut bytes, b"x", 0), Err(RedactionLimit));
         assert_eq!(bytes.capacity(), 0); // Rejected before allocation, not after extension.
+        Ok(())
+    }
+
+    #[test]
+    fn aligned_replacement_tracks_forbidden_cuts_across_passes() -> Result<(), NeedleError> {
+        let set = NeedleSet::from_findings(&[
+            FindingRaw {
+                label: "long",
+                raw: "abcdefgh",
+            },
+            FindingRaw {
+                label: "short",
+                raw: "uvwxyz",
+            },
+        ])?;
+        let line = b"abcdefgh-uvwxyz";
+        let only = |cut: usize| (0..line.len()).map(|i| i == cut).collect::<Vec<_>>();
+        assert_eq!(
+            replace_all_bounded_aligned(line, &set, 64, &[false; 15]),
+            replace_all_bounded(line, &set, 64).map_err(|_| AlignedError::Limit)
+        );
+        // Index 9 starts the second needle; the first pass shifts it before the check.
+        // Index 8 ends the first needle.
+        for cut in [9, 8] {
+            assert_eq!(
+                replace_all_bounded_aligned(line, &set, 64, &only(cut)),
+                Err(AlignedError::Split)
+            );
+        }
+        assert_eq!(
+            replace_all_bounded_aligned(line, &set, 64, &[false; 14]),
+            Err(AlignedError::Split)
+        );
+        assert_eq!(
+            replace_all_bounded_aligned(line, &set, 1, &[false; 15]),
+            Err(AlignedError::Limit)
+        );
         Ok(())
     }
 
