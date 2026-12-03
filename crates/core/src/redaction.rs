@@ -324,12 +324,19 @@ impl RedactionPlan {
         original: &[u8],
         is_json: bool,
     ) -> Result<(Vec<u8>, u64), RedactError> {
-        let (line, count) = if is_json {
+        if is_json {
+            // Find and redact env values before literal edits can alter an
+            // assignment name or cut through its value boundary.
+            let (env_redacted, env_count) =
+                json::redact_env(line, self.limits.max_output_line_bytes)?;
+            json::require_same_structure(original, &env_redacted)?;
+            let env_redacted = Zeroizing::new(env_redacted);
+
             // A literal edit must not leave a partial escape atom, such as the
             // `u0041` tail of `\u0041`, that still parses as different text.
-            let forbidden = json::forbidden_cuts(line)?;
-            needles::replace_all_bounded_aligned(
-                line,
+            let forbidden = json::forbidden_cuts(&env_redacted)?;
+            let (line, literal_count) = needles::replace_all_bounded_aligned(
+                &env_redacted,
                 &self.needles,
                 self.literal_output_limit,
                 &forbidden,
@@ -337,20 +344,28 @@ impl RedactionPlan {
             .map_err(|err| match err {
                 needles::AlignedError::Limit => RedactError::Budget,
                 needles::AlignedError::Split => RedactError::JsonBoundary,
-            })?
-        } else {
-            needles::replace_all_bounded(line, &self.needles, self.literal_output_limit)
-                .map_err(|_| RedactError::Budget)?
-        };
-        let line = Zeroizing::new(line);
-        let count = u64::try_from(count).map_err(|_| RedactError::Budget)?;
-        let (line, n) = if is_json {
+            })?;
             json::require_same_structure(original, &line)?;
-            json::redact_env(&line, self.limits.max_output_line_bytes)?
+            let literal_count = u64::try_from(literal_count).map_err(|_| RedactError::Budget)?;
+            Ok((
+                line,
+                literal_count
+                    .checked_add(env_count)
+                    .ok_or(RedactError::Budget)?,
+            ))
         } else {
-            self.redact_plain_env(&line)?
-        };
-        Ok((line, count.checked_add(n).ok_or(RedactError::Budget)?))
+            let (line, literal_count) =
+                needles::replace_all_bounded(line, &self.needles, self.literal_output_limit)
+                    .map_err(|_| RedactError::Budget)?;
+            let literal_count = u64::try_from(literal_count).map_err(|_| RedactError::Budget)?;
+            let (line, env_count) = self.redact_plain_env(&line)?;
+            Ok((
+                line,
+                literal_count
+                    .checked_add(env_count)
+                    .ok_or(RedactError::Budget)?,
+            ))
+        }
     }
 
     fn redact_plain_env(&self, line: &[u8]) -> Result<(Vec<u8>, u64), RedactError> {

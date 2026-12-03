@@ -120,8 +120,7 @@ pub(super) fn redact_env(line: &[u8], limit: usize) -> Result<(Vec<u8>, u64), Re
                 // A skipped apostrophe may have opened a quote after all
                 // (`x'pre AUTH=a b'`, `x'pre " AUTH=a b" c'`); any later `'`
                 // makes the value ambiguous, whatever quote is open now.
-                if quotes.apostrophe && last_apostrophe.is_some_and(|at| at >= name.end())
-                {
+                if quotes.apostrophe && last_apostrophe.is_some_and(|at| at >= name.end()) {
                     return Err(RedactError::JsonBoundary);
                 }
                 let len = match quotes.open {
@@ -205,6 +204,13 @@ impl QuoteState {
             match (self.open, byte) {
                 (Some(b'"') | None, b'\\') => at += 1,
                 (None, b'"') => self.open = Some(b'"'),
+                (Some(b'\''), b'\'') if is_apostrophe(text, at) => {
+                    // A contraction inside a tracked single-quoted region can
+                    // look like its closing quote. Remember the ambiguity so
+                    // an assignment later in that region fails closed.
+                    self.apostrophe = true;
+                    self.open = None;
+                }
                 // Prose apostrophes (`don't`) are not shell quotes, but one that
                 // touches the name (`x'AUTH=..'`) may enclose the value.
                 (None, b'\'') if at + 1 == to || !is_apostrophe(text, at) => {
@@ -227,8 +233,9 @@ fn is_apostrophe(text: &[u8], at: usize) -> bool {
 }
 
 // A value may mix adjacent bare and quoted fragments. Only unquoted,
-// unescaped whitespace ends it. This is not a shell parser: ambiguous
-// quote/escape boundaries block rather than emitting a partial replacement.
+// unescaped whitespace ends a supported value. This is not a shell parser:
+// ambiguous quote, escape, or operator boundaries block rather than emitting
+// a partial replacement.
 fn value_len(mut value: &[u8]) -> Result<usize, RedactError> {
     let total = value.len();
     while let Some((&byte, rest)) = value.split_first() {
@@ -244,9 +251,11 @@ fn value_len(mut value: &[u8]) -> Result<usize, RedactError> {
             b'$' => rest
                 .get(expansion_len(rest)?..)
                 .ok_or(RedactError::JsonBoundary)?,
-            b'`' => return Err(RedactError::JsonBoundary),
-            // Process substitution nests arbitrary shell, like `$(..)`.
-            b'<' | b'>' if rest.first() == Some(&b'(') => return Err(RedactError::JsonBoundary),
+            // Backticks and unquoted shell operators can end this assignment
+            // and begin a command or redirect. Their grammar is unsupported.
+            b'`' | b';' | b'|' | b'&' | b'<' | b'>' => {
+                return Err(RedactError::JsonBoundary);
+            }
             _ => rest,
         };
     }
@@ -292,7 +301,7 @@ fn quoted_len(quote: u8, body: &[u8]) -> Result<usize, RedactError> {
 // Parameter expansion is accepted only without spaces, quotes or nesting.
 fn expansion_len(rest: &[u8]) -> Result<usize, RedactError> {
     match rest.first() {
-        Some(b'\'' | b'(') => Err(RedactError::JsonBoundary),
+        Some(b'\'' | b'(' | b'[') => Err(RedactError::JsonBoundary),
         Some(b'{') => rest
             .iter()
             .skip(1)

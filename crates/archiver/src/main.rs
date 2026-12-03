@@ -1,13 +1,13 @@
 //! Native asynchronous CLI. The dry-run branch precedes all mutable/store/scanner setup.
 
-use std::io::{Write as _, stdout};
+use std::io::{Write as _, stderr, stdout};
 use std::sync::Arc;
 use std::time::Duration;
 
 use disk_archive::{
     Error,
     blocking::BlockingPool,
-    cli::{Arguments, USAGE},
+    cli::{Arguments, USAGE, write_report},
     discovery,
     pipeline::{Options, Report, Services},
 };
@@ -73,17 +73,7 @@ fn entry() -> Result<(), Error> {
         .build()
         .map_err(|_| Error::Worker)?;
     let report = runtime.block_on(execute(config, options, arguments.profile))?;
-    if report.cancelled {
-        return Err(Error::Cancelled);
-    }
-    writeln!(
-        stdout().lock(),
-        "deleted={} retained={} namespace_conflicts={}",
-        report.deleted,
-        report.retained,
-        report.namespace_conflicts
-    )
-    .map_err(|_| Error::Io)
+    write_report(&report, stdout().lock(), stderr().lock())
 }
 
 async fn execute(

@@ -5,6 +5,8 @@ use disk_archive_core::redaction::{FindingRaw, Limits, PlanBuilder, RedactError}
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 #[test]
+// LINT-JUSTIFICATION: Keep raw and expected JSONL cases paired in one table.
+#[allow(clippy::too_many_lines)] // The table keeps raw/expected JSONL cases paired.
 fn env_redaction_preserves_raw_json_outside_values() -> TestResult {
     let plan = PlanBuilder::new(Limits::default())
         .and_then(|b| b.finish([]))
@@ -110,6 +112,26 @@ fn env_redaction_preserves_raw_json_outside_values() -> TestResult {
             r#"{"log":"AUTH=[REDACTED] keep"}"#,
             1,
         ),
+        (
+            r#"{"log":"AUTH='one;two' keep"}"#,
+            r#"{"log":"AUTH=[REDACTED] keep"}"#,
+            1,
+        ),
+        (
+            r#"{"log":"AUTH=one\\;two keep"}"#,
+            r#"{"log":"AUTH=[REDACTED] keep"}"#,
+            1,
+        ),
+        (
+            r#"{"log":"AUTH=\"one;two|three&four<five>six\" keep"}"#,
+            r#"{"log":"AUTH=[REDACTED] keep"}"#,
+            1,
+        ),
+        (
+            r#"{"log":"AUTH=one\\;two\\|three\\&four\\<five\\>six keep"}"#,
+            r#"{"log":"AUTH=[REDACTED] keep"}"#,
+            1,
+        ),
     ] {
         for newline in ["", "\n", "\r\n"] {
             let input = format!("{{\"before\":true}}\n{before}{newline}");
@@ -161,6 +183,11 @@ fn ambiguous_env_boundary_or_member_name_fails_closed() -> TestResult {
         r#"{"log":"AUTH=\"$(printf \"one two\")\" tail"}"#,
         r#"{"log":"AUTH=`printf 'one two'` tail"}"#,
         r#"{"log":"AUTH=${DUMMY:-one two} tail"}"#,
+        r#"{"log":"AUTH=$[0 + 123456] tail"}"#,
+        r#"{"log":"echo 'don't print AUTH=secret value' done"}"#,
+        r#"{"log":"'it's AUTH=a b' tail"}"#,
+        r#"{"log":"AUTH=demo;printf KEEP"}"#,
+        r#"{"log":"AUTH=demo>file KEEP"}"#,
         r#"{"log":"AUTH=word\\"}"#,
         r#"{"log":"AUTH=word\\\nnext"}"#,
         r#"{"API_TOKEN=example":1,"API_TOKEN=[REDACTED]":2}"#,
@@ -172,6 +199,38 @@ fn ambiguous_env_boundary_or_member_name_fails_closed() -> TestResult {
             Err(RedactError::JsonBoundary)
         );
         assert_eq!(out, [] as [u8; 0]);
+    }
+    Ok(())
+}
+
+#[test]
+fn env_assignments_are_redacted_before_literal_edits() -> TestResult {
+    for (raw, input, expected) in [
+        (
+            r#""first"#,
+            r#"{"log":"AUTH=\"first second\" tail"}"#,
+            r#"{"log":"AUTH=[REDACTED] tail"}"#,
+        ),
+        (
+            "API_TOKEN",
+            r#"{"log":"API_TOKEN=secret tail"}"#,
+            r#"{"log":"[REDACTED-synthetic]=[REDACTED] tail"}"#,
+        ),
+    ] {
+        let mut builder = PlanBuilder::new(Limits::default()).map_err(|_| "limits")?;
+        builder
+            .push(&FindingRaw {
+                label: "synthetic",
+                raw,
+            })
+            .map_err(|_| "finding")?;
+        let plan = builder.finish([]).map_err(|_| "plan")?;
+        let mut out = Vec::new();
+        let report = plan
+            .redact(input.as_bytes(), &mut out)
+            .map_err(|_| "redact")?;
+        assert_eq!(out, expected.as_bytes());
+        assert_eq!(report.replacements, if raw == "API_TOKEN" { 2 } else { 1 });
     }
     Ok(())
 }

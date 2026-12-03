@@ -141,7 +141,12 @@ appearing replacement. A terminal manifest is initiated only after normal comple
 observed cancellation. Cancellation during an in-flight manifest request can have an unknown
 remote commit outcome; manifests never grant deletion authority.
 
-`pipeline::{run, Options, Services, Report}` is the embedding/performance seam. `ScanEngine`
+`pipeline::{run, Options, Services, Report}` is the embedding/performance seam. `Report::retention`
+breaks down existing `retained` events by value-free reason; `namespace_conflicts` is the same
+count as the namespace-conflict bucket, not extra events. The CLI keeps its stdout summary
+unchanged and emits nonzero buckets on stderr after normal completion. See the
+[usage guide](../../docs/usage.md#normal-operation-destructive-cooperative-ownership-required).
+`ScanEngine`
 provides object-safe borrowed findings; its gateway checks complete EOF, byte/finding counts
 and callback poisoning. The CLI always supplies the native scanner. A benchmark-only alternative
 must meet the same scan contract; scanner-only comparisons are not full legacy E2E equivalence.

@@ -21,7 +21,7 @@ use disk_archive_verified::{lifecycle::SourceIdentity, needles::FindingRaw};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    Error, discovery,
+    BlockReason, Error, discovery,
     filesystem::{self, Candidate},
     profile::{self, Stage},
 };
@@ -72,7 +72,7 @@ pub fn process(
         return Err(Error::SourceChanged);
     }
     snapshot.rewind().map_err(|_| Error::Io)?;
-    let mut builder = PlanBuilder::new(limits).map_err(|_| Error::Blocked)?;
+    let mut builder = PlanBuilder::new(limits).map_err(|_| REDACTION_FAILED)?;
     let mut detectors = BTreeMap::<String, u64>::new();
     profile::work(Stage::Scan, candidate.profile_id, || {
         scanner::scan(scanner, Cancellable(&mut snapshot, cancel), |finding| {
@@ -81,14 +81,18 @@ pub fn process(
                     label: finding.label,
                     raw: finding.raw,
                 })
-                .map_err(|_| Error::Budget)?;
+                .map_err(|_| REDACTION_FAILED)?;
             let count = detectors.entry(finding.rule_id.to_owned()).or_default();
             *count = count.checked_add(1).ok_or(Error::Budget)?;
             Ok(())
         })
     })
-    .map_err(|_| Error::Blocked)?;
-    let plan = builder.finish([]).map_err(|_| Error::Blocked)?;
+    .map_err(|error| match error {
+        Error::BlockedAt(_) => error,
+        Error::Budget => Error::BlockedAt(BlockReason::ScanBounds),
+        _ => Error::Blocked,
+    })?;
+    let plan = builder.finish([]).map_err(|_| REDACTION_FAILED)?;
     snapshot.rewind().map_err(|_| Error::Io)?;
     let mut output = TemporaryFile::new(work_dir, counters)?;
     profile::work(Stage::Redact, candidate.profile_id, || {
@@ -97,7 +101,7 @@ pub fn process(
             BoundedOutput::new(&mut output, max_bytes),
         )
     })
-    .map_err(|_| Error::Blocked)?;
+    .map_err(|_| REDACTION_FAILED)?;
     drop(plan);
     drop(snapshot);
     let mut output = profile::work(Stage::Verify, candidate.profile_id, || {
@@ -143,6 +147,16 @@ pub fn process(
     })
 }
 
+const REDACTION_FAILED: Error = Error::BlockedAt(BlockReason::RedactionFailed);
+const VERIFICATION_FAILED: Error = Error::BlockedAt(BlockReason::VerificationFailed);
+
+fn verification_scan_error(error: Error) -> Error {
+    match error {
+        Error::Blocked => VERIFICATION_FAILED,
+        error => error,
+    }
+}
+
 fn verify_output(
     mut output: TemporaryFile,
     scanner: &dyn ScanEngine,
@@ -156,29 +170,31 @@ fn verify_output(
     let mut drops = Vec::new();
     scanner::scan(scanner, Cancellable(&mut output, cancel), |finding| {
         if drops.len() >= limits.max_drop_lines {
-            return Err(Error::Budget);
+            return Err(VERIFICATION_FAILED);
         }
         drops.push(finding.line);
         Ok(())
-    })?;
+    })
+    .map_err(verification_scan_error)?;
     if drops.is_empty() {
         return Ok(output);
     }
     output.rewind().map_err(|_| Error::Io)?;
     let mut fallback = TemporaryFile::new(work_dir, counters)?;
     let plan = PlanBuilder::new(limits)
-        .map_err(|_| Error::Blocked)?
+        .map_err(|_| REDACTION_FAILED)?
         .finish(drops)
-        .map_err(|_| Error::Blocked)?;
+        .map_err(|_| REDACTION_FAILED)?;
     plan.redact(
         Cancellable(&mut output, cancel),
         BoundedOutput::new(&mut fallback, max_bytes),
     )
-    .map_err(|_| Error::Blocked)?;
+    .map_err(|_| REDACTION_FAILED)?;
     fallback.rewind().map_err(|_| Error::Io)?;
-    let summary = scanner::scan(scanner, Cancellable(&mut fallback, cancel), |_| Ok(()))?;
+    let summary = scanner::scan(scanner, Cancellable(&mut fallback, cancel), |_| Ok(()))
+        .map_err(verification_scan_error)?;
     if summary.findings != 0 {
-        return Err(Error::Blocked);
+        return Err(VERIFICATION_FAILED);
     }
     Ok(fallback)
 }

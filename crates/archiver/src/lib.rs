@@ -17,6 +17,21 @@ pub mod scanner;
 pub mod state;
 pub mod work;
 
+/// Value-free reasons for a candidate that failed closed before upload preparation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BlockReason {
+    /// The native scanner rejected a carrier it could not safely represent for redaction.
+    UnsupportedEncoding,
+    /// The scanner reported that it hit a resource limit.
+    ScanBounds,
+    /// A read/engine failure or contract violation prevented a complete scan.
+    ScanIncomplete,
+    /// Building a redaction plan or applying the rewrite failed.
+    RedactionFailed,
+    /// The output could not pass local post-rewrite verification.
+    VerificationFailed,
+}
+
 /// Static, value-free failures. Never embed source bytes, paths or SDK diagnostics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -34,8 +49,10 @@ pub enum Error {
     Worker,
     /// Cancellation was requested.
     Cancelled,
-    /// Scan/redaction verification failed closed.
+    /// Scan/redaction verification failed closed without a more specific reason.
     Blocked,
+    /// Scan/redaction verification failed closed for a known static reason.
+    BlockedAt(BlockReason),
     /// Remote verification or transport failed.
     Store,
     /// AWS credential resolution failed (for example an expired SSO session), so the final
