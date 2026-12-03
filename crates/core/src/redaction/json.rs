@@ -116,6 +116,11 @@ pub(super) fn redact_env(line: &[u8], limit: usize) -> Result<(Vec<u8>, u64), Re
             while let Some(name) = assignment.find_at(text, next) {
                 quotes.advance(text, next, name.start())?;
                 let value = text.get(name.end()..).ok_or(RedactError::JsonBoundary)?;
+                // A skipped apostrophe may have opened a quote after all
+                // (`x'pre AUTH=a b'`); a later `'` makes the value ambiguous.
+                if quotes.open.is_none() && quotes.apostrophe && value.contains(&b'\'') {
+                    return Err(RedactError::JsonBoundary);
+                }
                 let len = match quotes.open {
                     // `"AUTH=first second"`: the enclosing quote bounds the value,
                     // and its closing quote stays in place.
@@ -165,6 +170,7 @@ fn may_contain_assignment(bytes: &[u8]) -> bool {
 #[derive(Default)]
 struct QuoteState {
     open: Option<u8>,
+    apostrophe: bool,
 }
 
 impl QuoteState {
@@ -172,6 +178,14 @@ impl QuoteState {
         let mut at = from;
         while at < to {
             let byte = *text.get(at).ok_or(RedactError::JsonBoundary)?;
+            // Substitutions and ANSI-C quotes nest their own quoting, so the
+            // quote state after them is unknown.
+            let nested = byte == b'`'
+                || byte == b'$' && text.get(at + 1) == Some(&b'(')
+                || byte == b'$' && self.open.is_none() && text.get(at + 1) == Some(&b'\'');
+            if nested && self.open != Some(b'\'') {
+                return Err(RedactError::JsonBoundary);
+            }
             match (self.open, byte) {
                 (Some(b'"') | None, b'\\') => at += 1,
                 (None, b'"') => self.open = Some(b'"'),
@@ -180,6 +194,7 @@ impl QuoteState {
                 (None, b'\'') if at + 1 == to || !is_apostrophe(text, at) => {
                     self.open = Some(b'\'');
                 }
+                (None, b'\'') => self.apostrophe = true,
                 (Some(quote), _) if byte == quote => self.open = None,
                 _ => {}
             }
