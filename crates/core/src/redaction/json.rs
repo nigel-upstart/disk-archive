@@ -113,12 +113,16 @@ pub(super) fn redact_env(line: &[u8], limit: usize) -> Result<(Vec<u8>, u64), Re
             };
             let mut next = 0;
             let mut quotes = QuoteState::default();
+            let last_apostrophe = text.iter().rposition(|&b| b == b'\'');
             while let Some(name) = assignment.find_at(text, next) {
                 quotes.advance(text, next, name.start())?;
                 let value = text.get(name.end()..).ok_or(RedactError::JsonBoundary)?;
                 // A skipped apostrophe may have opened a quote after all
                 // (`x'pre AUTH=a b'`); a later `'` makes the value ambiguous.
-                if quotes.open.is_none() && quotes.apostrophe && value.contains(&b'\'') {
+                if quotes.open.is_none()
+                    && quotes.apostrophe
+                    && last_apostrophe.is_some_and(|at| at >= name.end())
+                {
                     return Err(RedactError::JsonBoundary);
                 }
                 let len = match quotes.open {
@@ -185,6 +189,16 @@ impl QuoteState {
                 || byte == b'$' && self.open.is_none() && text.get(at + 1) == Some(&b'\'');
             if nested && self.open != Some(b'\'') {
                 return Err(RedactError::JsonBoundary);
+            }
+            // `${VAR:-"x"}` hides quotes inside the expansion. Only complete
+            // simple `${NAME}` forms that end before the name are skipped.
+            if byte == b'$' && self.open != Some(b'\'') && text.get(at + 1) == Some(&b'{') {
+                let rest = text.get(at + 1..).ok_or(RedactError::JsonBoundary)?;
+                at += 1 + expansion_len(rest)?;
+                if at > to {
+                    return Err(RedactError::JsonBoundary);
+                }
+                continue;
             }
             match (self.open, byte) {
                 (Some(b'"') | None, b'\\') => at += 1,

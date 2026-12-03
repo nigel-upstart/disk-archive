@@ -81,6 +81,16 @@ fn env_redaction_preserves_raw_json_outside_values() -> TestResult {
             1,
         ),
         (
+            r#"{"log":"\"${HOME}/x AUTH=one two\" tail"}"#,
+            r#"{"log":"\"${HOME}/x AUTH=[REDACTED]\" tail"}"#,
+            1,
+        ),
+        (
+            r#"{"log":"don't set AUTH=dummy keep AUTH=dummy keep"}"#,
+            r#"{"log":"don't set AUTH=[REDACTED] keep AUTH=[REDACTED] keep"}"#,
+            2,
+        ),
+        (
             r#"{"log":"don't set AUTH=dummy keep"}"#,
             r#"{"log":"don't set AUTH=[REDACTED] keep"}"#,
             1,
@@ -129,6 +139,7 @@ fn ambiguous_env_boundary_or_member_name_fails_closed() -> TestResult {
         r#"{"log":"`echo \"AUTH=first second\"`"}"#,
         r#"{"log":"x'prefix AUTH=first second' tail"}"#,
         r#"{"log":"$'AUTH=first\\' second' tail"}"#,
+        r#"{"log":"\"${VAR:-\"AUTH=first second\"}\" tail"}"#,
         r#"{"log":"\"AUTH=first second\"suffix run"}"#,
         r#"{"log":"AUTH=\"${VAR:-\"first second\"}\" keep"}"#,
         r#"{"log":"AUTH=$'first\\'second secret'"}"#,
