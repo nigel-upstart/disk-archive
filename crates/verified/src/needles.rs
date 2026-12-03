@@ -147,11 +147,13 @@ fn replace_passes(
             let head = rest.get(..pos).ok_or(AlignedError::Limit)?;
             let tail = rest.get(pos + needle.len()..).ok_or(AlignedError::Limit)?;
             let start = offset + pos;
-            if let Some(mask) = &mask
-                && (mask.get(start) != Some(&false)
-                    || mask.get(start + needle.len()).is_some_and(|&cut| cut))
-            {
-                return Err(AlignedError::Split);
+            if let Some(mask) = &mask {
+                // Verus builds this crate before Rust 2024, so no let chains.
+                if mask.get(start) != Some(&false)
+                    || mask.get(start + needle.len()).is_some_and(|&cut| cut)
+                {
+                    return Err(AlignedError::Split);
+                }
             }
             append_bounded(&mut next.0, head, max_bytes).map_err(limit)?;
             append_bounded(&mut next.0, replacement, max_bytes).map_err(limit)?;
