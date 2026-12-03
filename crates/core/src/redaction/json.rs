@@ -106,6 +106,14 @@ pub(super) fn redact_env(line: &[u8], limit: usize) -> Result<(Vec<u8>, u64), Re
                 Zeroizing::new(Vec::new())
             };
             let text = if escaped { decoded.as_slice() } else { raw };
+            // A line continuation can split the name before the regex sees it.
+            if escaped
+                && text
+                    .windows(2)
+                    .any(|pair| matches!(pair, [b'\\', b'\r' | b'\n']))
+            {
+                return Err(RedactError::JsonBoundary);
+            }
             let mut source = SourceCursor {
                 raw,
                 consumed: 0,

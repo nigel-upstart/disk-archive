@@ -162,6 +162,8 @@ fn ambiguous_env_boundary_or_member_name_fails_closed() -> TestResult {
         .map_err(|_| "plan")?;
     let overlong = format!(r#"{{"log":"API_TOKEN=\"{}\" tail"}}"#, "x".repeat(4097));
     for input in [
+        r#"{"log":"TO\\\nKEN=dummy keep"}"#,
+        r#"{"log":"TOKEN\\\n=dummy keep"}"#,
         r#"{"log":"API_TOKEN=\"no closing quote", "keep":true}"#,
         r#"{"log":"API_TOKEN=\"first\nsecond\" tail"}"#,
         r#"{"log":"AUTH=word\"no close"}"#,
