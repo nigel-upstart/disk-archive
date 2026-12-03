@@ -116,7 +116,7 @@ pub(super) async fn blocked_carriers(
     assert_eq!(carriers.len(), 47);
     let fixture = Fixture::new(0)?;
     for (index, carrier) in carriers.iter().enumerate() {
-        // Check the exact native error first; the shell deliberately exposes only static Blocked.
+        // Check the exact native error independently from the shell's aggregate classification.
         assert!(
             matches!(
                 scanner.scan(carrier.as_slice(), |_| Ok(())),
@@ -138,6 +138,12 @@ pub(super) async fn blocked_carriers(
     .await?;
     assert_eq!(report.deleted, 0);
     assert_eq!(report.retained, carriers.len());
+    assert_eq!(
+        report
+            .retention
+            .count(RetentionReason::BlockedAt(BlockReason::UnsupportedEncoding)),
+        carriers.len()
+    );
     assert_eq!(mock.source_put_attempts(), before);
     assert_eq!(before, 0);
     assert_eq!(fixture.remaining()?, carriers.len());
@@ -198,7 +204,7 @@ async fn escaped_spans_preserve_records_and_unmapped_inputs_retain_originals()
         // Missing metadata cannot excuse a transformed secret, even after callbacks.
         format!("{}{{\"hidden\":\"{unicode}\"}}\n", "x%20".repeat(4097)).into_bytes(),
         // Carrier budget exhaustion remains a file-level failure.
-        vec![b'A'; 1_048_577],
+        vec![b'A'; disk_archive_scanner::Limits::default().line_bytes + 1],
         // A doubled-backslash needle variant would start inside the preceding
         // JSON escape and leave an invalid escape behind; block instead.
         format!(
@@ -235,6 +241,12 @@ async fn escaped_spans_preserve_records_and_unmapped_inputs_retain_originals()
     .await?;
     assert_eq!(report.deleted, 1);
     assert_eq!(report.retained, blocked.len());
+    assert_eq!(
+        report
+            .retention
+            .count(RetentionReason::BlockedAt(BlockReason::ScanBounds)),
+        1
+    );
     assert_eq!(mock.source_put_attempts(), 1);
     assert_eq!(fixture.remaining()?, blocked.len());
     for (index, input) in blocked.iter().enumerate() {

@@ -166,7 +166,7 @@ def main() -> int:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--samples", type=int, default=None)
     args = parser.parse_args()
-    samples = args.samples or tomllib.loads(LIMITS.read_text())["workload"]["samples"]
+    samples = args.samples if args.samples is not None else tomllib.loads(LIMITS.read_text())["workload"]["samples"]
     if not 1 <= samples <= 20:
         raise ValueError("sample count out of range")
     return run(args.output, samples)

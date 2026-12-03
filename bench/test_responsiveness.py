@@ -1,6 +1,7 @@
 """Synthetic receipt controls for the issue #3 evaluator; no measured evidence."""
 import copy
 from pathlib import Path
+from unittest.mock import patch
 import tomllib
 import unittest
 
@@ -79,6 +80,15 @@ class EvaluateTests(unittest.TestCase):
     def test_thresholds_must_be_exact_bounds(self):
         with self.assertRaises(ValueError):
             responsiveness.over(histogram({}, 0.0), BOUNDS, 1_234)
+
+
+class CliTests(unittest.TestCase):
+    def test_explicit_zero_samples_is_rejected_before_collection(self):
+        with patch.object(responsiveness.sys, "argv", ["responsiveness", "--output", "unused.json", "--samples", "0"]):
+            with patch.object(responsiveness, "run") as collect:
+                with self.assertRaisesRegex(ValueError, "sample count out of range"):
+                    responsiveness.main()
+                collect.assert_not_called()
 
 
 if __name__ == "__main__":
