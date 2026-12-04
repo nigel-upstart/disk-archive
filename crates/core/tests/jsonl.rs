@@ -172,6 +172,7 @@ fn ambiguous_env_boundary_or_member_name_fails_closed() -> TestResult {
         r#"{"log":"\"$(echo \"AUTH=first second\")\""}"#,
         r#"{"log":"`echo \"AUTH=first second\"`"}"#,
         r#"{"log":"x'prefix AUTH=first second' tail"}"#,
+        r#"{"log":"x'prefix AUTH=first second"}"#,
         r#"{"log":"$'AUTH=first\\' second' tail"}"#,
         r#"{"log":"\"${VAR:-\"AUTH=first second\"}\" tail"}"#,
         r#"{"log":"x'prefix \" AUTH=first second\" third' tail"}"#,
@@ -225,6 +226,21 @@ fn empty_env_assignment_value_is_preserved() -> TestResult {
 }
 
 #[test]
+fn unrelated_line_continuation_preserves_json_record() -> TestResult {
+    let plan = PlanBuilder::new(Limits::default())
+        .and_then(|b| b.finish([]))
+        .map_err(|_| "plan")?;
+    let input = r#"{"log":"ordinary\\\ntext = 1"}"#;
+    let mut out = Vec::new();
+    let report = plan
+        .redact(input.as_bytes(), &mut out)
+        .map_err(|_| "redact")?;
+    assert_eq!(out, input.as_bytes());
+    assert_eq!(report.replacements, 0);
+    Ok(())
+}
+
+#[test]
 fn env_assignments_are_redacted_before_literal_edits() -> TestResult {
     for (raw, input, expected) in [
         (
@@ -256,6 +272,11 @@ fn env_assignments_are_redacted_before_literal_edits() -> TestResult {
             "unused",
             r#"{"log":"AUTH=start'example value'\"more\"end tail"}"#,
             r#"{"log":"AUTH=[REDACTED] tail"}"#,
+        ),
+        (
+            "unused",
+            r#"{"log":"don't set AUTH=dummy keep"}"#,
+            r#"{"log":"don't set AUTH=[REDACTED] keep"}"#,
         ),
     ] {
         let mut builder = PlanBuilder::new(Limits::default()).map_err(|_| "limits")?;

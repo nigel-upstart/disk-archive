@@ -109,9 +109,14 @@ pub(super) fn redact_env(
                 Zeroizing::new(Vec::new())
             };
             let text = if escaped { decoded.as_slice() } else { raw };
-            // A line continuation can split the name before the regex sees it.
+            // Check whether folding a line continuation joins a sensitive
+            // name before deciding whether the record has an ambiguous edge.
             if escaped && has_shell_line_continuation(text) {
-                return Err(RedactError::JsonBoundary);
+                let folded = fold_shell_line_continuations(text)?;
+                if assignment.is_match(folded.as_slice()) {
+                    return Err(RedactError::JsonBoundary);
+                }
+                continue;
             }
             let mut source = SourceCursor {
                 raw,
@@ -218,12 +223,21 @@ impl QuoteState {
                     self.apostrophe = true;
                     self.open = None;
                 }
-                // Prose apostrophes (`don't`) are not shell quotes, but one that
-                // touches the name (`x'AUTH=..'`) may enclose the value.
-                (None, b'\'') if at + 1 == to || !is_apostrophe(text, at) => {
+                // A quote directly adjacent to the name bounds its value.
+                (None, b'\'') if at + 1 == to => self.open = Some(b'\''),
+                // Recognized contractions (`don't`, `we're`) are prose.
+                (None, b'\'') if is_contraction_apostrophe(text, at) => {
+                    self.apostrophe = true;
+                }
+                // An apostrophe between letters can be prose or an opening
+                // shell quote; remember the ambiguity and keep the quote open.
+                (None, b'\'') if is_apostrophe(text, at) => {
+                    self.apostrophe = true;
                     self.open = Some(b'\'');
                 }
-                (None, b'\'') => self.apostrophe = true,
+                (None, b'\'') => {
+                    self.open = Some(b'\'');
+                }
                 (Some(quote), _) if byte == quote => self.open = None,
                 _ => {}
             }
@@ -239,6 +253,20 @@ fn is_apostrophe(text: &[u8], at: usize) -> bool {
     before.is_some_and(u8::is_ascii_alphanumeric) && after.is_some_and(u8::is_ascii_alphanumeric)
 }
 
+fn is_contraction_apostrophe(text: &[u8], at: usize) -> bool {
+    const CONTRACTION_ENDINGS: [&[u8]; 7] = [b"t", b"s", b"re", b"ve", b"ll", b"d", b"m"];
+    let before = at.checked_sub(1).and_then(|i| text.get(i));
+    let Some(rest) = text.get(at + 1..) else {
+        return false;
+    };
+    before.is_some_and(u8::is_ascii_alphabetic)
+        && CONTRACTION_ENDINGS.iter().any(|ending| {
+            rest.get(..ending.len())
+                .is_some_and(|tail| tail.eq_ignore_ascii_case(ending))
+                && !rest.get(ending.len()).is_some_and(u8::is_ascii_alphabetic)
+        })
+}
+
 fn has_shell_line_continuation(text: &[u8]) -> bool {
     let mut backslashes = 0_usize;
     for &byte in text {
@@ -252,6 +280,38 @@ fn has_shell_line_continuation(text: &[u8]) -> bool {
         backslashes = 0;
     }
     false
+}
+
+fn fold_shell_line_continuations(text: &[u8]) -> Result<Zeroizing<Vec<u8>>, RedactError> {
+    let mut folded = Zeroizing::new(Vec::new());
+    folded
+        .try_reserve_exact(text.len())
+        .map_err(|_| RedactError::Budget)?;
+    let mut at = 0;
+    while at < text.len() {
+        if text.get(at) != Some(&b'\\') {
+            folded.push(*text.get(at).ok_or(RedactError::JsonBoundary)?);
+            at += 1;
+            continue;
+        }
+
+        let start = at;
+        while text.get(at) == Some(&b'\\') {
+            at += 1;
+        }
+        let newline = text.get(at).copied();
+        let slashes = at - start;
+        if slashes % 2 == 1 && matches!(newline, Some(b'\n' | b'\r')) {
+            folded.extend_from_slice(text.get(start..at - 1).ok_or(RedactError::JsonBoundary)?);
+            at += 1;
+            if newline == Some(b'\r') && text.get(at) == Some(&b'\n') {
+                at += 1;
+            }
+        } else {
+            folded.extend_from_slice(text.get(start..at).ok_or(RedactError::JsonBoundary)?);
+        }
+    }
+    Ok(folded)
 }
 
 // A value may mix adjacent bare and quoted fragments. Only unquoted,
