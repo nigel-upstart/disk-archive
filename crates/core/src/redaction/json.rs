@@ -110,11 +110,7 @@ pub(super) fn redact_env(
             };
             let text = if escaped { decoded.as_slice() } else { raw };
             // A line continuation can split the name before the regex sees it.
-            if escaped
-                && text
-                    .windows(2)
-                    .any(|pair| matches!(pair, [b'\\', b'\r' | b'\n']))
-            {
+            if escaped && has_shell_line_continuation(text) {
                 return Err(RedactError::JsonBoundary);
             }
             let mut source = SourceCursor {
@@ -243,6 +239,21 @@ fn is_apostrophe(text: &[u8], at: usize) -> bool {
     before.is_some_and(u8::is_ascii_alphanumeric) && after.is_some_and(u8::is_ascii_alphanumeric)
 }
 
+fn has_shell_line_continuation(text: &[u8]) -> bool {
+    let mut backslashes = 0_usize;
+    for &byte in text {
+        if byte == b'\\' {
+            backslashes += 1;
+            continue;
+        }
+        if matches!(byte, b'\r' | b'\n') && backslashes % 2 == 1 {
+            return true;
+        }
+        backslashes = 0;
+    }
+    false
+}
+
 // A value may mix adjacent bare and quoted fragments. Only unquoted,
 // unescaped whitespace ends a supported value. This is not a shell parser:
 // ambiguous quote, escape, or operator boundaries block rather than emitting
@@ -294,6 +305,9 @@ fn quoted_len(quote: u8, body: &[u8]) -> Result<usize, RedactError> {
             break;
         }
         if !escaped && byte == quote {
+            if quote == b'\'' && is_apostrophe(body, i) {
+                return Err(RedactError::JsonBoundary);
+            }
             return Ok(i + 1);
         }
         // Double quotes still expand nested substitutions, whose own quotes

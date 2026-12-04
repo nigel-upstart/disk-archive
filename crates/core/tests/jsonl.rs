@@ -194,6 +194,7 @@ fn ambiguous_env_boundary_or_member_name_fails_closed() -> TestResult {
         r#"{"log":"AUTH=demo>file KEEP"}"#,
         r#"{"log":"AUTH=word\\"}"#,
         r#"{"log":"AUTH=word\\\nnext"}"#,
+        r#"{"log":"AUTH='don't print dummy' tail"}"#,
         r#"{"AUTH=":1}"#,
         r#"{"API_TOKEN=example":1,"API_TOKEN=[REDACTED]":2}"#,
         &overlong,
@@ -244,6 +245,16 @@ fn env_assignments_are_redacted_before_literal_edits() -> TestResult {
         (
             "unused",
             r#"{"log":"AUTH=\\(first\\ second\\) tail"}"#,
+            r#"{"log":"AUTH=[REDACTED] tail"}"#,
+        ),
+        (
+            "unused",
+            r#"{"log":"AUTH=one\u005c\u005c\nkeep"}"#,
+            r#"{"log":"AUTH=[REDACTED]\nkeep"}"#,
+        ),
+        (
+            "unused",
+            r#"{"log":"AUTH=start'example value'\"more\"end tail"}"#,
             r#"{"log":"AUTH=[REDACTED] tail"}"#,
         ),
     ] {
