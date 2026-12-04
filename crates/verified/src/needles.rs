@@ -87,10 +87,28 @@ pub fn replace_all_bounded(
     needles: &NeedleSet,
     max_bytes: usize,
 ) -> Result<(Vec<u8>, usize), RedactionLimit> {
+    replace_all_bounded_guarded(line, needles, max_bytes, |_, _| Ok(()))
+}
+
+/// Bounded replacement with a check on the current input and actual needle
+/// before each pass that follows an earlier substitution. The caller checks
+/// the original line separately.
+///
+/// # Errors
+/// Returns a size or allocation error, or the error from the pass check.
+pub fn replace_all_bounded_guarded<E: From<RedactionLimit>>(
+    line: &[u8],
+    needles: &NeedleSet,
+    max_bytes: usize,
+    mut check_pass: impl FnMut(&[u8], &[u8]) -> Result<(), E>,
+) -> Result<(Vec<u8>, usize), E> {
     let mut output = WipeBuffer(Vec::new());
     append_bounded(&mut output.0, line, max_bytes)?;
     let mut count = 0_usize;
     for (needle, replacement) in &needles.0 {
+        if count != 0 {
+            check_pass(&output.0, needle)?;
+        }
         let mut rest = output.0.as_slice();
         let mut next = WipeBuffer(Vec::new());
         while let Some(pos) = rest
@@ -189,43 +207,16 @@ impl NeedleSet {
     ///
     /// # Errors
     ///
-    /// Returns [`RedactionLimit`] when a needle is empty, arithmetic overflows,
-    /// or scanning the line would exceed `max_work`.
+    /// Returns [`RedactionLimit`] for an empty needle or exhausted work.
     pub fn visit_occurrences_bounded(
         &self,
         line: &[u8],
-        max_work: usize,
+        remaining: &mut usize,
         mut visit: impl FnMut(usize, usize) -> bool,
     ) -> Result<bool, RedactionLimit> {
-        let mut work = 0_usize;
         for (needle, _) in &self.0 {
-            if needle.is_empty() {
-                return Err(RedactionLimit);
-            }
-            let mut at = 0_usize;
-            loop {
-                let rest = line.get(at..).ok_or(RedactionLimit)?;
-                let windows = rest
-                    .len()
-                    .checked_sub(needle.len())
-                    .map_or(0, |count| count.saturating_add(1));
-                let scan_work = windows.checked_mul(needle.len()).ok_or(RedactionLimit)?;
-                work = work.checked_add(scan_work).ok_or(RedactionLimit)?;
-                if work > max_work {
-                    return Err(RedactionLimit);
-                }
-                let Some(found) = rest
-                    .windows(needle.len())
-                    .position(|window| window == needle)
-                else {
-                    break;
-                };
-                let start = at.checked_add(found).ok_or(RedactionLimit)?;
-                let end = start.checked_add(needle.len()).ok_or(RedactionLimit)?;
-                if !visit(start, end) {
-                    return Ok(false);
-                }
-                at = start.checked_add(1).ok_or(RedactionLimit)?;
+            if !visit_overlapping_bounded(line, needle, remaining, &mut visit)? {
+                return Ok(false);
             }
         }
         Ok(true)
@@ -250,6 +241,29 @@ impl NeedleSet {
         }
         false
     }
+}
+
+/// Visit one needle's overlapping ranges. Charge its length per examined
+/// window and check the cap before comparing another window.
+///
+/// # Errors
+/// Returns [`RedactionLimit`] for an empty needle or exhausted work.
+pub fn visit_overlapping_bounded(
+    line: &[u8],
+    needle: &[u8],
+    remaining: &mut usize,
+    mut visit: impl FnMut(usize, usize) -> bool,
+) -> Result<bool, RedactionLimit> {
+    if needle.is_empty() {
+        return Err(RedactionLimit);
+    }
+    for (start, window) in line.windows(needle.len()).enumerate() {
+        *remaining = remaining.checked_sub(needle.len()).ok_or(RedactionLimit)?;
+        if window == needle && !visit(start, start + needle.len()) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Unbounded reference/test API; production must use `replace_all_bounded`.
@@ -396,7 +410,7 @@ mod tests {
         }])?;
         let mut ranges = Vec::new();
         assert_eq!(
-            set.visit_occurrences_bounded(b"%%%%%%%%", 100, |start, end| {
+            set.visit_occurrences_bounded(b"%%%%%%%%", &mut 18, |start, end| {
                 ranges.push((start, end));
                 true
             }),
@@ -404,7 +418,7 @@ mod tests {
         );
         assert_eq!(ranges, [(0, 6), (1, 7), (2, 8)]);
         assert_eq!(
-            set.visit_occurrences_bounded(&vec![b'%'; 1_048_576], 64, |_, _| true),
+            set.visit_occurrences_bounded(&vec![b'%'; 1_048_576], &mut 64, |_, _| true),
             Err(RedactionLimit)
         );
         Ok(())

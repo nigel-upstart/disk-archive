@@ -6,7 +6,7 @@
 //! guard does not reproduce the kernel's sequential selection algorithm.
 
 use super::RedactError;
-use disk_archive_verified::needles::NeedleSet;
+use disk_archive_verified::needles::{self, NeedleSet, RedactionLimit};
 
 const JSON: u8 = 1;
 const PERCENT: u8 = 2;
@@ -17,16 +17,36 @@ const PERCENT: u8 = 2;
 /// # Errors
 /// `EscapeBoundary` if a match splits an escape atom; `Budget` if the
 /// bounded search cannot prove alignment.
-pub(super) fn check(line: &[u8], needles: &NeedleSet, max_work: usize) -> Result<(), RedactError> {
+pub(super) fn replace(
+    line: &[u8],
+    needles: &NeedleSet,
+    max_bytes: usize,
+    work: &mut usize,
+) -> Result<(Vec<u8>, usize), RedactError> {
+    check(line, |aligned| {
+        needles.visit_occurrences_bounded(line, work, aligned)
+    })?;
+    needles::replace_all_bounded_guarded(line, needles, max_bytes, |current, needle| {
+        check(current, |aligned| {
+            needles::visit_overlapping_bounded(current, needle, work, aligned)
+        })
+    })
+}
+
+fn check(
+    line: &[u8],
+    visit: impl FnOnce(&mut dyn FnMut(usize, usize) -> bool) -> Result<bool, RedactionLimit>,
+) -> Result<(), RedactError> {
     if !line.iter().any(|b| *b == b'\\' || *b == b'%') {
         return Ok(());
     }
-    let marks = boundaries(line);
-    let aligned = |at: usize| marks.get(at).is_some_and(|mark| *mark == JSON | PERCENT);
-    if needles
-        .visit_occurrences_bounded(line, max_work, |start, end| aligned(start) && aligned(end))
-        .map_err(|_| RedactError::Budget)?
-    {
+    let mut marks = None;
+    if visit(&mut |start, end| {
+        let marks = marks.get_or_insert_with(|| boundaries(line));
+        [start, end]
+            .into_iter()
+            .all(|at| marks.get(at).is_some_and(|mark| *mark == JSON | PERCENT))
+    })? {
         Ok(())
     } else {
         Err(RedactError::EscapeBoundary)
@@ -97,7 +117,7 @@ mod tests {
     use super::*;
     use disk_archive_verified::needles::FindingRaw;
 
-    fn check(raws: &[&str], line: &[u8], max_work: usize) -> Result<(), RedactError> {
+    fn check(raws: &[&str], line: &[u8], mut work: usize) -> Result<(), RedactError> {
         let findings = raws
             .iter()
             .map(|raw| FindingRaw {
@@ -106,7 +126,9 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let needles = NeedleSet::from_findings(&findings).map_err(|_| RedactError::Invalid)?;
-        super::check(line, &needles, max_work)
+        super::check(line, |aligned| {
+            needles.visit_occurrences_bounded(line, &mut work, aligned)
+        })
     }
 
     #[test]

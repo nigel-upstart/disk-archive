@@ -38,6 +38,8 @@ pub struct Limits {
     pub max_derived_needles: usize,
     /// Logical bytes copied by the literal kernel per input line (not CPU instructions).
     pub max_literal_copy_bytes: usize,
+    /// Estimated byte comparisons for escape-alignment searches per input line.
+    pub max_escape_search_work: usize,
     /// Number of line numbers in the fallback pass.
     pub max_drop_lines: usize,
 }
@@ -52,6 +54,7 @@ impl Default for Limits {
             max_finding_bytes: 262_144,
             max_derived_needles: 256,
             max_literal_copy_bytes: 67_108_864,
+            max_escape_search_work: 134_217_728,
             max_drop_lines: 4096,
         }
     }
@@ -66,12 +69,18 @@ pub enum RedactError {
     Invalid,
     /// Ambiguous, mismatched, overlapping, or unterminated PEM boundaries.
     PemBoundary,
-    /// An escape-bearing needle occurrence would split a JSON or percent escape.
+    /// A needle occurrence would split a JSON or percent escape.
     EscapeBoundary,
     /// Read failed; partial output must be discarded.
     Read,
     /// Write failed; partial output must be discarded.
     Write,
+}
+
+impl From<needles::RedactionLimit> for RedactError {
+    fn from(_: needles::RedactionLimit) -> Self {
+        Self::Budget
+    }
 }
 
 struct OwnedFinding {
@@ -102,6 +111,7 @@ impl PlanBuilder {
             limits.max_finding_bytes,
             limits.max_derived_needles,
             limits.max_literal_copy_bytes,
+            limits.max_escape_search_work,
             limits.max_drop_lines,
         ]
         .contains(&0)
@@ -296,11 +306,9 @@ impl RedactionPlan {
     }
 
     fn transform(&self, line: &[u8]) -> Result<(Vec<u8>, u64), RedactError> {
-        // Check original bytes: replacement must not split an escape atom.
-        escapes::check(line, &self.needles, self.limits.max_literal_copy_bytes)?;
+        let mut work = self.limits.max_escape_search_work;
         let (line, count) =
-            needles::replace_all_bounded(line, &self.needles, self.literal_output_limit)
-                .map_err(|_| RedactError::Budget)?;
+            escapes::replace(line, &self.needles, self.literal_output_limit, &mut work)?;
         let line = Zeroizing::new(line);
         let count = u64::try_from(count).map_err(|_| RedactError::Budget)?;
         let (line, n) = self.substitute(self.env, &line, b"[REDACTED]", true)?;

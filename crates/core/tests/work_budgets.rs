@@ -4,6 +4,113 @@ use disk_archive_core::redaction::{FindingRaw, Limits, PlanBuilder, RedactError}
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 #[test]
+fn a_later_replacement_cannot_split_an_escape() -> TestResult {
+    let mut builder = PlanBuilder::new(Limits::default()).map_err(|_| "limits")?;
+    for raw in ["synthetic-value", "64[RED"] {
+        builder
+            .push(&FindingRaw {
+                label: "fixture",
+                raw,
+            })
+            .map_err(|_| "finding")?;
+    }
+    let plan = builder.finish([]).map_err(|_| "plan")?;
+    let mut output = Vec::new();
+    assert_eq!(
+        plan.redact(br#"{"v":"\u0064synthetic-value"}"#.as_slice(), &mut output),
+        Err(RedactError::EscapeBoundary)
+    );
+    assert_eq!(output.len(), 0);
+    Ok(())
+}
+
+#[test]
+fn the_first_and_later_passes_share_the_search_budget() -> TestResult {
+    let line = br#"{"v":"\u0041 synthetic-value other-value"}"#;
+    let raws = ["synthetic-value", "other-value"];
+    let original_work = raws
+        .iter()
+        .map(|raw| (line.len() - raw.len() + 1) * raw.len())
+        .sum();
+    let mut builder = PlanBuilder::new(Limits {
+        max_escape_search_work: original_work,
+        ..Limits::default()
+    })
+    .map_err(|_| "limits")?;
+    for raw in raws {
+        builder
+            .push(&FindingRaw {
+                label: "fixture",
+                raw,
+            })
+            .map_err(|_| "finding")?;
+    }
+    let plan = builder.finish([]).map_err(|_| "plan")?;
+    let mut output = Vec::new();
+    assert_eq!(
+        plan.redact(line.as_slice(), &mut output),
+        Err(RedactError::Budget)
+    );
+    assert_eq!(output.len(), 0);
+    Ok(())
+}
+
+#[test]
+fn repeated_aligned_matches_fit_the_default_search_budget() -> TestResult {
+    let raw = "f".repeat(40);
+    let mut builder = PlanBuilder::new(Limits::default()).map_err(|_| "limits")?;
+    builder
+        .push(&FindingRaw {
+            label: "fixture",
+            raw: &raw,
+        })
+        .map_err(|_| "finding")?;
+    let plan = builder.finish([]).map_err(|_| "plan")?;
+    let body = format!("{}{}", format!("{raw}.").repeat(12), "x".repeat(199_500));
+    let line = format!(r#"{{"v":"\u0041{body}"}}"#);
+    let mut output = Vec::new();
+    let report = plan
+        .redact(line.as_bytes(), &mut output)
+        .map_err(|_| "redact")?;
+    assert_eq!(report.replacements, 12);
+    assert_eq!(output, line.replace(&raw, "[REDACTED-fixture]").as_bytes());
+    Ok(())
+}
+
+#[test]
+fn long_absent_needles_on_escaped_lines_fit_the_default_search_budget() -> TestResult {
+    let line = format!(r#"{{"v":"\u0041{}"}}"#, "x".repeat(1_048_000));
+    let default_work = Limits::default().max_escape_search_work;
+    for work in [default_work, 1] {
+        let mut builder = PlanBuilder::new(Limits {
+            max_literal_copy_bytes: line.len() * 7,
+            max_escape_search_work: work,
+            ..Limits::default()
+        })
+        .map_err(|_| "limits")?;
+        for raw in ["f".repeat(40), "g".repeat(40)] {
+            builder
+                .push(&FindingRaw {
+                    label: "fixture",
+                    raw: &raw,
+                })
+                .map_err(|_| "finding")?;
+        }
+        let plan = builder.finish([]).map_err(|_| "plan")?;
+        let mut output = Vec::new();
+        let result = plan.redact(line.as_bytes(), &mut output);
+        if work == default_work {
+            assert_eq!(result.map_err(|_| "redact")?.replacements, 0);
+            assert_eq!(output, line.as_bytes());
+        } else {
+            assert_eq!(result, Err(RedactError::Budget));
+            assert_eq!(output.len(), 0);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn within_raw_budget_twenty_thousand_line_finding_is_rejected_before_construction() -> TestResult {
     let raw = (0..20_000)
         .map(|n| format!("{n:012}"))
@@ -87,6 +194,10 @@ fn full_escaped_multiline_and_duplicate_candidates_all_consume_budget() -> TestR
         },
         Limits {
             max_literal_copy_bytes: 0,
+            ..Limits::default()
+        },
+        Limits {
+            max_escape_search_work: 0,
             ..Limits::default()
         },
     ] {

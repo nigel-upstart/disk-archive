@@ -144,11 +144,13 @@ is charged to the carrier decode budget.
 
 Other records can contain the same spelling where no rule fires, so the scanner
 check alone cannot protect the whole file. Core redaction checks every actual
-literal-kernel needle on every line before replacement, including JSON/control
-escapes and line pieces. Any occurrence that starts or ends inside a valid JSON
-escape or `%XX` atom fails with `RedactError::EscapeBoundary`; the guard does
-not guess which overlapping form the replacement kernel will select. Search
-work has a per-line ceiling; exhaustion fails with `RedactError::Budget`. The
+literal-kernel needle on the original line, including JSON/control escapes and
+line pieces. Each pass after a substitution also checks its needle against the
+current line because the previous marker can create a new occurrence. Any
+occurrence that starts or ends inside a valid JSON escape or `%XX` atom fails
+with `RedactError::EscapeBoundary`, including overlapping occurrences. The
+original and subsequent checks share one per-line comparison budget independent
+of the literal copy budget. Exhaustion fails with `RedactError::Budget`. The
 archiver maps either error, like every redaction error, to a blocked file.
 
 A decoded full match touching a carrier edge blocks, as for raw matches: the
