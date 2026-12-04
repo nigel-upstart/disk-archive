@@ -141,13 +141,13 @@ pub(super) fn redact_env(
                     None => value_len(value)?,
                 };
                 next = name.end() + len;
-                if len == 0 {
-                    continue;
-                }
-                // Redacting a member name could collide with another key and hide
-                // unrelated data from consumers even if the JSON still parses.
+                // Assignments in member names violate the documented boundary
+                // even when their value is empty and no replacement is needed.
                 if is_key {
                     return Err(RedactError::JsonBoundary);
+                }
+                if len == 0 {
+                    continue;
                 }
                 let (from, to) = if escaped {
                     (source.advance_to(name.end())?, source.advance_to(next)?)
@@ -267,6 +267,10 @@ fn value_len(mut value: &[u8]) -> Result<usize, RedactError> {
             b'`' | b';' | b'|' | b'&' | b'<' | b'>' => {
                 return Err(RedactError::JsonBoundary);
             }
+            // Parenthesized shell arrays and groups can contain multiple
+            // assignment words; replacing only through the first whitespace
+            // would leave a secret suffix visible.
+            b'(' | b')' => return Err(RedactError::JsonBoundary),
             _ => rest,
         };
     }

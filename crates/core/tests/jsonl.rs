@@ -184,6 +184,8 @@ fn ambiguous_env_boundary_or_member_name_fails_closed() -> TestResult {
         r#"{"log":"AUTH=$(printf 'one two')"}"#,
         r#"{"log":"AUTH=\"$(printf \"one two\")\" tail"}"#,
         r#"{"log":"AUTH=`printf 'one two'` tail"}"#,
+        r#"{"log":"AUTH=(first second) tail"}"#,
+        r#"{"log":"(AUTH=dummy) tail"}"#,
         r#"{"log":"AUTH=${DUMMY:-one two} tail"}"#,
         r#"{"log":"AUTH=$[0 + 123456] tail"}"#,
         r#"{"log":"echo 'don't print AUTH=secret value' done"}"#,
@@ -192,6 +194,7 @@ fn ambiguous_env_boundary_or_member_name_fails_closed() -> TestResult {
         r#"{"log":"AUTH=demo>file KEEP"}"#,
         r#"{"log":"AUTH=word\\"}"#,
         r#"{"log":"AUTH=word\\\nnext"}"#,
+        r#"{"AUTH=":1}"#,
         r#"{"API_TOKEN=example":1,"API_TOKEN=[REDACTED]":2}"#,
         &overlong,
     ] {
@@ -202,6 +205,21 @@ fn ambiguous_env_boundary_or_member_name_fails_closed() -> TestResult {
         );
         assert_eq!(out, [] as [u8; 0]);
     }
+    Ok(())
+}
+
+#[test]
+fn empty_env_assignment_value_is_preserved() -> TestResult {
+    let plan = PlanBuilder::new(Limits::default())
+        .and_then(|b| b.finish([]))
+        .map_err(|_| "plan")?;
+    let input = r#"{"log":"AUTH= tail"}"#;
+    let mut out = Vec::new();
+    let report = plan
+        .redact(input.as_bytes(), &mut out)
+        .map_err(|_| "redact")?;
+    assert_eq!(out, input.as_bytes());
+    assert_eq!(report.replacements, 0);
     Ok(())
 }
 
@@ -217,6 +235,16 @@ fn env_assignments_are_redacted_before_literal_edits() -> TestResult {
             "API_TOKEN",
             r#"{"log":"API_TOKEN=secret tail"}"#,
             r#"{"log":"[REDACTED-synthetic]=[REDACTED] tail"}"#,
+        ),
+        (
+            "unused",
+            r#"{"log":"AUTH=\"(first second)\" tail"}"#,
+            r#"{"log":"AUTH=[REDACTED] tail"}"#,
+        ),
+        (
+            "unused",
+            r#"{"log":"AUTH=\\(first\\ second\\) tail"}"#,
+            r#"{"log":"AUTH=[REDACTED] tail"}"#,
         ),
     ] {
         let mut builder = PlanBuilder::new(Limits::default()).map_err(|_| "limits")?;
