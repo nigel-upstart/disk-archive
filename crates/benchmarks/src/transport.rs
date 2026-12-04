@@ -8,6 +8,7 @@ use std::{
     pin::Pin,
     sync::{Arc, Mutex},
     task::{Context, Poll},
+    time::Duration,
 };
 
 use hyper::{
@@ -230,6 +231,14 @@ impl MeasuringProxy {
     /// # Errors
     /// Invalid/non-loopback target, listener failure or incomplete observations.
     pub async fn start(endpoint: &str) -> Result<Self, ObservationError> {
+        Self::start_delayed(endpoint, Duration::ZERO).await
+    }
+
+    /// Forward with a fixed per-request delay; zero is identical to [`Self::start`].
+    ///
+    /// # Errors
+    /// Invalid/non-loopback target, listener failure or incomplete observations.
+    pub async fn start_delayed(endpoint: &str, delay: Duration) -> Result<Self, ObservationError> {
         let target = loopback(endpoint)?;
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -262,7 +271,7 @@ impl MeasuringProxy {
                 tracker.spawn(async move {
                     let _permit = permit;
                     let audit = observed.clone();
-                    let service = service_fn(move |request| forward(request, http.clone(), observed.clone(), target));
+                    let service = service_fn(move |request| forward(request, http.clone(), observed.clone(), target, delay));
                     tokio::select! {
                         () = stop.cancelled() => {},
                         result = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(socket), service) => {
@@ -440,6 +449,7 @@ async fn forward(
     http: Client<HttpConnector, ObservedBody>,
     observed: Observation,
     target: SocketAddr,
+    delay: Duration,
 ) -> Result<Response<Incoming>, ObservationError> {
     let result = async {
         if request.uri().scheme().is_some() || !valid_path(request.uri().path()) {
@@ -485,6 +495,11 @@ async fn forward(
             Ok(())
         })?;
         let _guard = RequestGuard(observed.clone());
+        // Delay only after the attempt is counted and active, so an attempt interrupted
+        // during the delay is still a recorded request, never a silently omitted one.
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
         let uri = format!(
             "http://{target}{}",
             request.uri().path_and_query().ok_or(ObservationError)?

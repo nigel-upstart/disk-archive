@@ -36,6 +36,9 @@ tasks:
   bench:gate:
     desc: Compare collected actual measurements; never capture or raise a baseline
     cmds: ['{{.QUIET}} python3 -B bench/gate.py {{.CLI_ARGS}}']
+  bench:responsiveness:
+    desc: Record-only issue 3 byte-budget and worker-stall check against a slow loopback S3 mock
+    cmds: ['{{.QUIET}} python3 -B bench/responsiveness.py {{.CLI_ARGS}}']
   sbom:
     cmds: ['{{.QUIET}} bash scripts/sbom.sh']
   coverage:
