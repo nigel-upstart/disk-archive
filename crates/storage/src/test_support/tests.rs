@@ -98,6 +98,7 @@ async fn real_http_single_multipart_resume_manifest_and_checksum_faults() -> Tes
             let result = store
                 .put_object_verified(&upload, CancellationToken::new())
                 .await;
+            let token = result?;
             let raw = mock
                 .client()
                 .head_object()
@@ -110,8 +111,6 @@ async fn real_http_single_multipart_resume_manifest_and_checksum_faults() -> Tes
                 matches!(checksum, ChecksumPolicy::Sha256),
                 "wire sha present {checksum:?}-{index}"
             );
-            assert!(result.is_ok(), "put {checksum:?}-{index}");
-            let token = result?;
             let mut changed = expected.source;
             changed.sha256 = [0; 32];
             assert!(disk_archive_verified::lifecycle::authorize_delete(token, &changed).is_err());
