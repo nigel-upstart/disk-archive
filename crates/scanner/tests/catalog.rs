@@ -1,7 +1,9 @@
 //! Independent synthetic planting manifest and curated benign fixtures.
 use std::collections::BTreeMap;
 
-use disk_archive_core::redaction::{FindingRaw, Limits as RedactionLimits, PlanBuilder};
+use disk_archive_core::redaction::{
+    FindingRaw, Limits as RedactionLimits, PlanBuilder, RedactError,
+};
 use disk_archive_scanner::{Limits, ScanError, Scanner};
 use zeroize::Zeroizing;
 mod support;
@@ -111,9 +113,12 @@ fn literal_escape_redaction(scanner: &Scanner) -> Result<(), Box<dyn std::error:
             .take(36)
             .collect::<String>()
     );
-    for secret in [
-        secret.as_str(),
-        "https://fixture_user:fixture_password@example.invalid/path",
+    for (secret, expect_blocked) in [
+        (secret.as_str(), false),
+        (
+            "https://fixture_user:fixture_password@example.invalid/path",
+            true,
+        ),
     ] {
         let input = format!(r#"{{"text":"before\n {secret} after\\nend"}}"#);
         let mut builder = PlanBuilder::new(RedactionLimits::default())
@@ -140,25 +145,24 @@ fn literal_escape_redaction(scanner: &Scanner) -> Result<(), Box<dyn std::error:
                 .windows(secret.len())
                 .any(|window| window == secret.as_bytes())
         );
-        // Generic URI syntax can also recognize a redaction marker as a
-        // password. Mirror the archiver's existing verified whole-line fallback.
+        // Generic URI syntax can recognize a redaction marker as a password.
+        // The fallback must refuse to erase the JSON record in that case.
         let mut drops = Vec::new();
         scanner.scan(output.as_slice(), |finding| {
             drops.push(finding.line());
             Ok(())
         })?;
-        if !drops.is_empty() {
+        assert_eq!(!drops.is_empty(), expect_blocked);
+        if expect_blocked {
             let fallback = PlanBuilder::new(RedactionLimits::default())
                 .map_err(|_| "fallback configuration")?
                 .finish(drops)
                 .map_err(|_| "fallback plan")?;
-            let mut clean = Zeroizing::new(Vec::new());
-            fallback
-                .redact(output.as_slice(), &mut *clean)
-                .map_err(|_| "fallback redaction")?;
-            output = clean;
+            assert_eq!(
+                fallback.redact(output.as_slice(), std::io::sink()),
+                Err(RedactError::JsonBoundary)
+            );
         }
-        assert_eq!(scanner.scan(output.as_slice(), |_| Ok(()))?.findings, 0);
     }
     Ok(())
 }

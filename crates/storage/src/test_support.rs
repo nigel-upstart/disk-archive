@@ -213,9 +213,10 @@ impl MockS3 {
                 .retry_config(RetryConfig::standard().with_max_attempts(3))
                 .timeout_config(
                     TimeoutConfig::builder()
+                        // Local multipart bodies pass through the fixture proxy and can be slow.
                         .connect_timeout(std::time::Duration::from_secs(2))
-                        .operation_attempt_timeout(std::time::Duration::from_secs(4))
-                        .operation_timeout(std::time::Duration::from_secs(15))
+                        .operation_attempt_timeout(std::time::Duration::from_secs(20))
+                        .operation_timeout(std::time::Duration::from_secs(90))
                         .build(),
                 )
                 .build(),

@@ -1567,7 +1567,6 @@ async fn already_unlinked_state_commit_gap_is_reconciled_without_unlink()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_catalog_real_http_s3_end_to_end() -> Result<(), Box<dyn std::error::Error>> {
     use disk_archive_storage::{SdkStore, StoreOptions, test_support::MockS3};
-    use sha2::{Digest as _, Sha256};
     let fixture = Fixture::new(3)?;
     plant_native(&fixture)?;
     let mock = MockS3::start().await?;
@@ -1604,9 +1603,10 @@ async fn native_catalog_real_http_s3_end_to_end() -> Result<(), Box<dyn std::err
         CancellationToken::new(),
     )
     .await?;
-    assert_eq!(report.deleted, 3);
-    assert_eq!(report.retained, 0);
-    assert_eq!(mock.source_put_attempts(), 3);
+    assert_eq!(
+        (report.deleted, report.retained, mock.source_put_attempts()),
+        (2, 1, 2)
+    );
     assert!(
         counters
             .snapshot()
@@ -1615,19 +1615,38 @@ async fn native_catalog_real_http_s3_end_to_end() -> Result<(), Box<dyn std::err
             > 0
     );
     assert_eq!(report.process_spawns, 0);
-    assert_eq!(fixture.remaining()?, 0);
+    // Redacting the URI still leaves a scanner finding, but the fallback cannot
+    // drop a valid JSON record. Keep the original bytes and avoid a source PUT.
+    assert_eq!(fixture.remaining()?, 1);
+    assert_eq!(
+        tokio::fs::read(fixture.root.join("1.jsonl")).await?,
+        format!("synthetic fixture.\n{NATIVE_URI}\n").as_bytes()
+    );
     let database = fixture.work.join("state.sqlite");
     let rows = pool
         .run(&CancellationToken::new(), move || read_rows(database))
         .await?;
     assert_eq!(rows.len(), 3);
-    assert!(
-        rows.iter()
-            .all(|row| row.status == disk_archive::state::Status::Deleted)
-    );
     assert!(rows.iter().any(|row| !row.detectors.is_empty()));
     assert!(!String::from_utf8_lossy(&serde_json::to_vec(&rows)?).contains("ghp_"));
-    for row in &rows {
+    verify_native_archives(&mock, &rows).await?;
+    drop(store);
+    mock.shutdown().await?;
+    Ok(())
+}
+
+async fn verify_native_archives(
+    mock: &disk_archive_storage::test_support::MockS3,
+    rows: &[Row],
+) -> Result<(), Box<dyn std::error::Error>> {
+    use sha2::{Digest as _, Sha256};
+    for row in rows {
+        if row.path.ends_with(b"/1.jsonl") {
+            assert!(row.status == disk_archive::state::Status::Blocked);
+            assert!(row.expected.is_none());
+            continue;
+        }
+        assert!(row.status == disk_archive::state::Status::Deleted);
         // Independently download actual mock objects, not just echoed HEAD metadata.
         let expected = ExpectedUpload::from_record(row.expected.as_deref().ok_or(Error::Worker)?)?;
         let response = mock
@@ -1650,9 +1669,15 @@ async fn native_catalog_real_http_s3_end_to_end() -> Result<(), Box<dyn std::err
         assert_eq!(source_hash, expected.source.sha256);
         assert!(!std::str::from_utf8(&decoded)?.contains("ghp_"));
         assert!(!std::str::from_utf8(&decoded)?.contains("fixture_password"));
+        if row.path.ends_with(b"/2.jsonl") {
+            let expected =
+                r#"{"text":"APP_TOKEN=[REDACTED]\nkeep the suffix and \"these quotes\"","id":2}"#;
+            assert_eq!(
+                decoded,
+                format!("synthetic fixture.\n{expected}\n").as_bytes()
+            );
+        }
     }
-    drop(store);
-    mock.shutdown().await?;
     Ok(())
 }
 
@@ -1688,6 +1713,9 @@ async fn production_snapshot_rewrite_and_rename_lifetimes_have_exact_peak()
     Ok(())
 }
 
+const NATIVE_URI: &str =
+    r#"{"text":"before\n https://fixture_user:fixture_password@example.invalid/path\nend"}"#;
+
 fn plant_native(fixture: &Fixture) -> Result<(), std::io::Error> {
     let mixed = "aB3dE5gH7jK9mN2pQ4sT6vW8yZ1cF0iL";
     let synthetic = format!(
@@ -1699,10 +1727,11 @@ fn plant_native(fixture: &Fixture) -> Result<(), std::io::Error> {
             0,
             format!(r#"{{"text":"before\n {synthetic} after\\nend"}}"#),
         ),
+        (1, String::from(NATIVE_URI)),
         (
-            1,
+            2,
             String::from(
-                r#"{"text":"before\n https://fixture_user:fixture_password@example.invalid/path\nend"}"#,
+                r#"{"text":"APP_TOKEN=\"example\"\nkeep the suffix and \"these quotes\"","id":2}"#,
             ),
         ),
     ] {
