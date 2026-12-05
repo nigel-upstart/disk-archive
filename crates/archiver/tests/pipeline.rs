@@ -543,6 +543,11 @@ fn mutate(path: PathBuf) -> Result<(), Error> {
     std::fs::write(path, b"synthetic concurrent change").map_err(|_| Error::Io)
 }
 
+/// Explicit spool byte budget for the slow-store backpressure test: two 64 KiB admission
+/// units. Queue counts alone would admit three concurrent spools at workers=1/queue=1
+/// (prepare worker, prepared queue and upload worker), so this budget is the binding limit.
+const BACKPRESSURE_BYTE_BUDGET: u64 = 2 * 65_536;
+
 #[test]
 fn minimum_capacity_pipeline_has_backpressure_without_writer_deadlock()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -554,11 +559,55 @@ fn minimum_capacity_pipeline_has_backpressure_without_writer_deadlock()
         .enable_all()
         .build()?;
     runtime.block_on(async {
+        let gate = Arc::new(UploadGate::default());
         let mut slow = fixture.store();
         slow.delay = Duration::from_millis(5);
+        slow.upload_gate = Some(gate.clone());
         let store = Arc::new(slow);
-        let services = fixture.services(store.clone(), Arc::new(SyntheticScanner))?;
+        let mut services = fixture.services(store.clone(), Arc::new(SyntheticScanner))?;
+        services.preparer = UploadPreparer::new(
+            PrepareOptions {
+                bucket: "synthetic-archive".into(),
+                work_dir: fixture.work.clone(),
+                disk_budget: BACKPRESSURE_BYTE_BUDGET,
+                max_spool_bytes: 65_536,
+                multipart_threshold: 8 * 1_048_576,
+                part_size: 8 * 1_048_576,
+                checksum: ChecksumPolicy::Crc64Nvme,
+            },
+            disk_archive_storage::BlockingPool::from_shared(services.pool.semaphore()),
+        )?;
+        // A clone shares the disk semaphore and reservation gauge with the pipeline.
+        let preparer = services.preparer.clone();
         let observed = services.counters.clone();
+        // Hold the FIRST upload until the byte budget is fully reserved, i.e. one spool in
+        // flight, one queued and the prepare worker waiting for quota while every upstream
+        // queue fills. Later uploads sample in-flight reservations, then proceed.
+        let sampler = tokio::spawn({
+            let (gate, preparer) = (gate.clone(), preparer.clone());
+            async move {
+                let mut saturated_while_held = false;
+                let mut max_sample = 0;
+                for upload in 0..24 {
+                    gate.entered.notified().await;
+                    if upload == 0 {
+                        saturated_while_held =
+                            tokio::time::timeout(Duration::from_secs(10), async {
+                                while preparer.reserved_disk_bytes() < BACKPRESSURE_BYTE_BUDGET {
+                                    tokio::time::sleep(Duration::from_millis(1)).await;
+                                }
+                            })
+                            .await
+                            .is_ok();
+                        // Let upstream stages settle against the full queues before release.
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    max_sample = max_sample.max(preparer.reserved_disk_bytes());
+                    gate.release.notify_one();
+                }
+                (saturated_while_held, max_sample)
+            }
+        });
         let report = tokio::time::timeout(
             Duration::from_secs(30),
             pipeline::run(
@@ -569,18 +618,34 @@ fn minimum_capacity_pipeline_has_backpressure_without_writer_deadlock()
             ),
         )
         .await??;
+        let (saturated_while_held, max_sample) =
+            tokio::time::timeout(Duration::from_secs(5), sampler).await??;
         assert_eq!(report.deleted, 24);
         assert_eq!(report.retained, 0);
         assert!(report.peak_active_stages <= options().workers * 4);
         assert!(report.peak_live_items <= 4 * (options().workers + options().queue_capacity) + 1);
         assert!(report.peak_live_items < 24);
+        // Byte backpressure: the budget was reached while an upload was held, never exceeded,
+        // and fully released after drain. While held, discovery, both upstream queues, the
+        // scan worker, the quota-blocked prepare worker, the prepared queue and the upload
+        // worker all owned an item at once.
+        assert!(saturated_while_held);
+        assert_eq!(max_sample, BACKPRESSURE_BYTE_BUDGET);
         assert_eq!(
-            report.process_spawns,
-            observed
-                .snapshot()
-                .map_err(|_| Error::Worker)?
-                .process_spawns
+            preparer.peak_reserved_disk_bytes(),
+            BACKPRESSURE_BYTE_BUDGET
         );
+        assert_eq!(preparer.reserved_disk_bytes(), 0);
+        assert!(report.peak_live_items >= 7);
+        // Logical temporary bytes (snapshot, rewrite and gzip spool, not RAM or RSS): at most
+        // one snapshot plus one rewrite per CPU job, plus spools inside the reserved budget.
+        let snapshot = observed.snapshot().map_err(|_| Error::Worker)?;
+        let cpu_jobs = u64::try_from(options().cpu_jobs)?;
+        assert!(
+            snapshot.peak_temp_bytes
+                <= BACKPRESSURE_BYTE_BUDGET + cpu_jobs * 2 * options().max_file_bytes
+        );
+        assert_eq!(report.process_spawns, snapshot.process_spawns);
         assert_eq!(report.process_spawns, 0);
         assert_eq!(store.puts.load(Ordering::SeqCst), 24);
         assert_eq!(store.manifests.load(Ordering::SeqCst), 1);
@@ -1593,7 +1658,6 @@ async fn already_unlinked_state_commit_gap_is_reconciled_without_unlink()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_catalog_real_http_s3_end_to_end() -> Result<(), Box<dyn std::error::Error>> {
     use disk_archive_storage::{SdkStore, StoreOptions, test_support::MockS3};
-    use sha2::{Digest as _, Sha256};
     let fixture = Fixture::new(3)?;
     plant_native(&fixture)?;
     let mock = MockS3::start().await?;
@@ -1630,9 +1694,10 @@ async fn native_catalog_real_http_s3_end_to_end() -> Result<(), Box<dyn std::err
         CancellationToken::new(),
     )
     .await?;
-    assert_eq!(report.deleted, 3);
-    assert_eq!(report.retained, 0);
-    assert_eq!(mock.source_put_attempts(), 3);
+    assert_eq!(
+        (report.deleted, report.retained, mock.source_put_attempts()),
+        (2, 1, 2)
+    );
     assert!(
         counters
             .snapshot()
@@ -1641,19 +1706,38 @@ async fn native_catalog_real_http_s3_end_to_end() -> Result<(), Box<dyn std::err
             > 0
     );
     assert_eq!(report.process_spawns, 0);
-    assert_eq!(fixture.remaining()?, 0);
+    // Redacting the URI still leaves a scanner finding, but the fallback cannot
+    // drop a valid JSON record. Keep the original bytes and avoid a source PUT.
+    assert_eq!(fixture.remaining()?, 1);
+    assert_eq!(
+        tokio::fs::read(fixture.root.join("1.jsonl")).await?,
+        format!("synthetic fixture.\n{NATIVE_URI}\n").as_bytes()
+    );
     let database = fixture.work.join("state.sqlite");
     let rows = pool
         .run(&CancellationToken::new(), move || read_rows(database))
         .await?;
     assert_eq!(rows.len(), 3);
-    assert!(
-        rows.iter()
-            .all(|row| row.status == disk_archive::state::Status::Deleted)
-    );
     assert!(rows.iter().any(|row| !row.detectors.is_empty()));
     assert!(!String::from_utf8_lossy(&serde_json::to_vec(&rows)?).contains("ghp_"));
-    for row in &rows {
+    verify_native_archives(&mock, &rows).await?;
+    drop(store);
+    mock.shutdown().await?;
+    Ok(())
+}
+
+async fn verify_native_archives(
+    mock: &disk_archive_storage::test_support::MockS3,
+    rows: &[Row],
+) -> Result<(), Box<dyn std::error::Error>> {
+    use sha2::{Digest as _, Sha256};
+    for row in rows {
+        if row.path.ends_with(b"/1.jsonl") {
+            assert!(row.status == disk_archive::state::Status::Blocked);
+            assert!(row.expected.is_none());
+            continue;
+        }
+        assert!(row.status == disk_archive::state::Status::Deleted);
         // Independently download actual mock objects, not just echoed HEAD metadata.
         let expected = ExpectedUpload::from_record(row.expected.as_deref().ok_or(Error::Worker)?)?;
         let response = mock
@@ -1676,9 +1760,15 @@ async fn native_catalog_real_http_s3_end_to_end() -> Result<(), Box<dyn std::err
         assert_eq!(source_hash, expected.source.sha256);
         assert!(!std::str::from_utf8(&decoded)?.contains("ghp_"));
         assert!(!std::str::from_utf8(&decoded)?.contains("fixture_password"));
+        if row.path.ends_with(b"/2.jsonl") {
+            let expected =
+                r#"{"text":"APP_TOKEN=[REDACTED]\nkeep the suffix and \"these quotes\"","id":2}"#;
+            assert_eq!(
+                decoded,
+                format!("synthetic fixture.\n{expected}\n").as_bytes()
+            );
+        }
     }
-    drop(store);
-    mock.shutdown().await?;
     Ok(())
 }
 
@@ -1714,6 +1804,9 @@ async fn production_snapshot_rewrite_and_rename_lifetimes_have_exact_peak()
     Ok(())
 }
 
+const NATIVE_URI: &str =
+    r#"{"text":"before\n https://fixture_user:fixture_password@example.invalid/path\nend"}"#;
+
 fn plant_native(fixture: &Fixture) -> Result<(), std::io::Error> {
     let mixed = "aB3dE5gH7jK9mN2pQ4sT6vW8yZ1cF0iL";
     let synthetic = format!(
@@ -1725,10 +1818,11 @@ fn plant_native(fixture: &Fixture) -> Result<(), std::io::Error> {
             0,
             format!(r#"{{"text":"before\n {synthetic} after\\nend"}}"#),
         ),
+        (1, String::from(NATIVE_URI)),
         (
-            1,
+            2,
             String::from(
-                r#"{"text":"before\n https://fixture_user:fixture_password@example.invalid/path\nend"}"#,
+                r#"{"text":"APP_TOKEN=\"example\"\nkeep the suffix and \"these quotes\"","id":2}"#,
             ),
         ),
     ] {

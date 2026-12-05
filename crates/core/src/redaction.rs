@@ -13,9 +13,16 @@ use regex::bytes::Regex;
 use zeroize::Zeroizing;
 
 mod escapes;
+mod json;
 mod pem;
+
+const ENV_NAME: &str = r"(?-u)([A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIALS|AUTH)[A-Z0-9_]*=)";
+const ENV_REPLACEMENT: &[u8] = b"[REDACTED]";
 static ENV: LazyLock<Result<Regex, RedactError>> = LazyLock::new(|| {
-    Regex::new(r#"(?-u)((?:[A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIALS|AUTH)[A-Z0-9_]*)=)("[^"\n]{0,4096}"|'[^'\n]{0,4096}'|[^\s"']+)"#).map_err(|_| RedactError::Invalid)
+    Regex::new(&format!(
+        r#"{ENV_NAME}("[^"\n]{{0,4096}}"|'[^'\n]{{0,4096}}'|[^\s"']+)"#
+    ))
+    .map_err(|_| RedactError::Invalid)
 });
 
 /// Borrowed scanner finding. No Debug, Clone or serialization of raw values.
@@ -38,7 +45,7 @@ pub struct Limits {
     pub max_derived_needles: usize,
     /// Logical bytes copied by the literal kernel per input line (not CPU instructions).
     pub max_literal_copy_bytes: usize,
-    /// Estimated byte comparisons for escape-alignment searches per input line.
+    /// Byte comparisons and escape projection work per input line.
     pub max_escape_search_work: usize,
     /// Number of line numbers in the fallback pass.
     pub max_drop_lines: usize,
@@ -71,6 +78,8 @@ pub enum RedactError {
     PemBoundary,
     /// A needle occurrence would split a JSON or percent escape.
     EscapeBoundary,
+    /// Unsupported JSON escapes, ambiguous edits, or a change to the record structure.
+    JsonBoundary,
     /// Read failed; partial output must be discarded.
     Read,
     /// Write failed; partial output must be discarded.
@@ -263,6 +272,9 @@ impl RedactionPlan {
         let mut line = Zeroizing::new(Vec::new());
         let mut pem = pem::BoundedPem::new(self.limits);
         let mut report = Report::default();
+        // Literal edits can remove a line's LF. A JSON record emitted after such
+        // a prefix would join the previous record instead of starting its own.
+        let mut open_line = false;
         while read_line(&mut reader, &mut line, self.limits.max_line_bytes)? {
             report.lines = report.lines.checked_add(1).ok_or(RedactError::Budget)?;
             let drop_line = self.drops.contains(&report.lines);
@@ -270,16 +282,19 @@ impl RedactionPlan {
                 return Err(RedactError::PemBoundary);
             }
             // Validate original bytes before substitutions can erase or alter delimiters.
+            let is_json = json::is_record(&line)?;
             let Some((bounded, pem_count)) = pem.push(&line)? else {
+                if is_json {
+                    return Err(RedactError::JsonBoundary);
+                }
                 continue;
             };
             let bounded = Zeroizing::new(bounded);
             let (transformed, count) = if drop_line {
-                (b"[REDACTED-LINE]\n".to_vec(), 1)
+                (Zeroizing::new(b"[REDACTED-LINE]\n".to_vec()), 1)
             } else {
-                self.transform(&bounded)?
+                self.transform(&bounded, &line, is_json)?
             };
-            let transformed = Zeroizing::new(transformed);
             if transformed.len() > self.limits.max_output_line_bytes {
                 return Err(RedactError::Budget);
             }
@@ -287,6 +302,16 @@ impl RedactionPlan {
             let guarded_bytes = Zeroizing::new(guarded.bytes);
             if guarded_bytes.len() > self.limits.max_output_line_bytes {
                 return Err(RedactError::Budget);
+            }
+            if is_json
+                && (open_line
+                    || guarded_bytes.as_slice() != line.as_slice()
+                        && !json::is_record(&guarded_bytes)?)
+            {
+                return Err(RedactError::JsonBoundary);
+            }
+            if let Some(&last) = guarded_bytes.last() {
+                open_line = last != b'\n';
             }
             report.replacements = report
                 .replacements
@@ -305,41 +330,76 @@ impl RedactionPlan {
         Ok(report)
     }
 
-    fn transform(&self, line: &[u8]) -> Result<(Vec<u8>, u64), RedactError> {
+    fn transform(
+        &self,
+        line: &[u8],
+        original: &[u8],
+        is_json: bool,
+    ) -> Result<(Zeroizing<Vec<u8>>, u64), RedactError> {
         let mut work = self.limits.max_escape_search_work;
-        let (line, count) =
-            escapes::replace(line, &self.needles, self.literal_output_limit, &mut work)?;
-        let line = Zeroizing::new(line);
-        let count = u64::try_from(count).map_err(|_| RedactError::Budget)?;
-        let (line, n) = self.substitute(self.env, &line, b"[REDACTED]", true)?;
-        Ok((line, count.checked_add(n).ok_or(RedactError::Budget)?))
+        if is_json {
+            // Find and redact env values before literal edits can alter an
+            // assignment name or cut through its value boundary.
+            let (env_redacted, env_count) =
+                json::redact_env(line, self.limits.max_output_line_bytes)?;
+            json::require_same_structure(original, &env_redacted)?;
+
+            // A literal edit must not leave a partial escape atom, such as the
+            // `u0041` tail of `\u0041`, that still parses as different text.
+            let forbidden = json::forbidden_cuts(&env_redacted)?;
+            let (line, literal_count) = escapes::replace(
+                &env_redacted,
+                &self.needles,
+                self.literal_output_limit,
+                Some(&forbidden),
+                &mut work,
+            )?;
+            let line = Zeroizing::new(line);
+            json::require_same_structure(original, &line)?;
+            let literal_count = u64::try_from(literal_count).map_err(|_| RedactError::Budget)?;
+            Ok((
+                line,
+                literal_count
+                    .checked_add(env_count)
+                    .ok_or(RedactError::Budget)?,
+            ))
+        } else {
+            let (line, literal_count) = escapes::replace(
+                line,
+                &self.needles,
+                self.literal_output_limit,
+                None,
+                &mut work,
+            )?;
+            let line = Zeroizing::new(line);
+            let literal_count = u64::try_from(literal_count).map_err(|_| RedactError::Budget)?;
+            let (line, env_count) = self.redact_plain_env(&line)?;
+            Ok((
+                line,
+                literal_count
+                    .checked_add(env_count)
+                    .ok_or(RedactError::Budget)?,
+            ))
+        }
     }
 
-    fn substitute(
-        &self,
-        regex: &Regex,
-        line: &[u8],
-        marker: &[u8],
-        keep_name: bool,
-    ) -> Result<(Vec<u8>, u64), RedactError> {
+    fn redact_plain_env(&self, line: &[u8]) -> Result<(Zeroizing<Vec<u8>>, u64), RedactError> {
         let mut output = Zeroizing::new(Vec::new());
         let mut pos = 0;
         let mut count = 0_u64;
-        for captures in regex.captures_iter(line) {
+        for captures in self.env.captures_iter(line) {
             let matched = captures.get(0).ok_or(RedactError::Invalid)?;
+            let name = captures.get(1).ok_or(RedactError::Invalid)?;
             append(
                 &mut output,
-                line.get(pos..matched.start()).ok_or(RedactError::Invalid)?,
+                line.get(pos..name.end()).ok_or(RedactError::Invalid)?,
                 self.limits.max_output_line_bytes,
             )?;
-            if keep_name {
-                append(
-                    &mut output,
-                    captures.get(1).ok_or(RedactError::Invalid)?.as_bytes(),
-                    self.limits.max_output_line_bytes,
-                )?;
-            }
-            append(&mut output, marker, self.limits.max_output_line_bytes)?;
+            append(
+                &mut output,
+                ENV_REPLACEMENT,
+                self.limits.max_output_line_bytes,
+            )?;
             pos = matched.end();
             count = count.checked_add(1).ok_or(RedactError::Budget)?;
         }
@@ -348,7 +408,7 @@ impl RedactionPlan {
             line.get(pos..).ok_or(RedactError::Invalid)?,
             self.limits.max_output_line_bytes,
         )?;
-        Ok((std::mem::take(&mut *output), count))
+        Ok((output, count))
     }
 }
 

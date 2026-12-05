@@ -147,9 +147,12 @@ check alone cannot protect the whole file. Core redaction checks every actual
 literal-kernel needle on the original line, including JSON/control escapes and
 line pieces. Each pass after a substitution also checks its needle against the
 current line because the previous marker can create a new occurrence. Any
-occurrence that starts or ends inside a valid JSON escape or `%XX` atom fails
-with `RedactError::EscapeBoundary`, including overlapping occurrences. The
-original and subsequent checks share one per-line comparison budget independent
+occurrence that starts or ends inside a valid JSON escape or `%XX` atom fails,
+including overlapping occurrences and atoms exposed by nested decoding.
+Original JSONL atom cuts return `JsonBoundary`. The additional alignment
+checks return `EscapeBoundary`. The guard builds projected cuts only after
+a match and skips comparison when no valid escape exists.
+Actual compared bytes and projection work share a per-line budget independent
 of the literal copy budget. Exhaustion fails with `RedactError::Budget`. The
 archiver maps either error, like every redaction error, to a blocked file.
 

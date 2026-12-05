@@ -5,6 +5,7 @@ use std::io::{Read as _, Seek as _, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use disk_archive_metrics::{AppendLease, Counters};
 use disk_archive_verified::age::Timestamp;
@@ -82,8 +83,42 @@ pub struct UploadPreparer {
     options: PrepareOptions,
     disk: Arc<Semaphore>,
     existing: Arc<OnceCell<OwnedSemaphorePermit>>,
+    gauge: Arc<Gauge>,
     cpu: BlockingPool,
     counters: Option<Arc<Counters>>,
+}
+
+/// Recorded spool reservations shared by every clone. A reservation is counted only after
+/// its semaphore permit is held and uncounted before that permit is released, so the value
+/// and its peak never exceed the semaphore's holdings (capped at the disk budget). Because
+/// acquisition and recording are separate steps, the peak is a lower bound on the
+/// instantaneous holdings: a reservation released before a concurrent one is recorded
+/// is not counted together with it.
+#[derive(Default)]
+struct Gauge {
+    reserved: AtomicU64,
+    peak: AtomicU64,
+}
+
+impl Gauge {
+    fn add(&self, bytes: u64) {
+        let reserved = self.reserved.fetch_add(bytes, Ordering::SeqCst) + bytes;
+        self.peak.fetch_max(reserved, Ordering::SeqCst);
+    }
+}
+
+/// Disk reservation owned by one preparation and then by its spool until cleanup.
+struct Reservation {
+    bytes: u64,
+    gauge: Arc<Gauge>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        // Runs before the permit field is released back to the semaphore.
+        self.gauge.reserved.fetch_sub(self.bytes, Ordering::SeqCst);
+    }
 }
 
 impl UploadPreparer {
@@ -99,6 +134,7 @@ impl UploadPreparer {
             options,
             disk: Arc::new(Semaphore::new(permits)),
             existing: Arc::new(OnceCell::new()),
+            gauge: Arc::new(Gauge::default()),
             cpu,
             counters: None,
         })
@@ -129,10 +165,14 @@ impl UploadPreparer {
                     .cpu
                     .run(cancel, move |child| existing_spool_units(&options, &child))
                     .await?;
-                self.disk
+                let permit = self
+                    .disk
                     .clone()
                     .try_acquire_many_owned(units)
-                    .map_err(|_| StoreError::Budget)
+                    .map_err(|_| StoreError::Budget)?;
+                // Orphan quota is held for this preparer's lifetime and never released.
+                self.gauge.add(u64::from(units) * DISK_UNIT);
+                Ok(permit)
             })
             .await?;
         Ok(())
@@ -185,6 +225,13 @@ impl UploadPreparer {
             () = cancel.cancelled() => return Err(StoreError::Cancelled),
             permit = self.disk.clone().acquire_many_owned(u32::try_from(units).map_err(|_| StoreError::Budget)?) => permit.map_err(|_| StoreError::Budget)?,
         };
+        let bytes = units * DISK_UNIT;
+        self.gauge.add(bytes);
+        let permit = Reservation {
+            bytes,
+            gauge: self.gauge.clone(),
+            _permit: permit,
+        };
         let options = self.options.clone();
         let counters = self.counters.clone();
         self.cpu
@@ -208,6 +255,15 @@ impl UploadPreparer {
         self.options.disk_budget / DISK_UNIT * DISK_UNIT
             - u64::try_from(self.disk.available_permits()).unwrap_or(0) * DISK_UNIT
     }
+
+    /// Peak of simultaneously recorded spool reservations (rounded up to 64 KiB units)
+    /// across every clone: prepared uploads waiting in queues plus uploads in flight.
+    /// Never above the disk budget; a lower bound on the semaphore's true peak holdings
+    /// (see `Gauge`). Logical admission bytes, not allocated RAM, RSS or filesystem blocks.
+    #[must_use]
+    pub fn peak_reserved_disk_bytes(&self) -> u64 {
+        self.gauge.peak.load(Ordering::SeqCst)
+    }
 }
 
 /// Immutable-by-contract prepared snapshot; owns private spool and disk reservation until cleanup.
@@ -221,7 +277,7 @@ pub struct PreparedUpload {
 
 pub(crate) struct Spool {
     file: Option<NamedTempFile>,
-    _disk: OwnedSemaphorePermit,
+    _disk: Reservation,
     metrics: Option<AppendLease>,
 }
 
@@ -288,7 +344,7 @@ fn existing_spool_units(
 }
 
 struct PreparationResources {
-    permit: OwnedSemaphorePermit,
+    permit: Reservation,
     counters: Option<Arc<Counters>>,
 }
 

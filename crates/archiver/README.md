@@ -48,8 +48,11 @@ also maps to persisted `Blocked`: supported recoverable encoded carriers never r
 PUTs unchanged. Bounded JSON/percent provenance can admit a literal secret beside unrelated
 escapes only when the unchanged sensitive bytes map to the same actual raw native secret
 capture, under a newline-restart-safe rule with non-artificial match boundaries. Normal
-redaction and whole-output verification still apply, including the whole-line fallback if a
-redaction marker itself matches URI syntax. Encoded copies, changed sensitive bytes, opaque
+redaction and whole-output verification still apply. If a redaction marker itself matches URI
+syntax and the whole-line fallback would drop a valid JSON record, the original stays local
+without an upload. Env-assignment redaction preserves JSON escape boundaries; any rewrite
+that would invalidate a valid record also blocks before source replacement. Encoded copies,
+changed sensitive bytes, opaque
 decoding and ambiguous source proofs still block; general encoded-offset redaction remains
 [issue 18](https://github.com/nigel-upstart/disk-archive/issues/18).
 The full-catalog HTTP test covers JSON Unicode, percent, base64, UTF-16LE/BE,

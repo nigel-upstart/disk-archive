@@ -27,7 +27,7 @@ Required: `DISK_ARCHIVE_BUCKET`, `DISK_ARCHIVE_PREFIX`. Optional:
 | `MAX_FINDING_BYTES` | 256 KiB total raw UTF-8; max 1 MiB |
 | `MAX_DERIVED_NEEDLES` | 256 conservative candidates; max 1024 |
 | `MAX_LITERAL_COPY_BYTES` | 64 MiB literal copy traffic per line; max 1 GiB |
-| `MAX_ESCAPE_SEARCH_WORK` | 128 MiB of estimated escape-alignment byte comparisons per line; max 1 GiB |
+| `MAX_ESCAPE_SEARCH_WORK` | 128 MiB of escape-alignment work per line; max 1 GiB |
 | `MAX_DROP_LINES` | 4096; max 65536 |
 
 All budgets are positive. Empty optional values are invalid. Relative setting
@@ -50,8 +50,10 @@ one initial copy plus one rebuild per needle cannot exceed the logical literal
 copy-traffic budget. An input/output exceeding that reduced cap blocks. This is
 not a CPU-instruction/time theorem or a budget for regex work/comparison lengths.
 Escape alignment uses its own shared per-line budget before literal replacement.
-It charges the needle length for each window examined in the original line and
-in later passes whose input may have changed. Exhaustion blocks the file.
+It charges compared bytes in the original line and in later passes whose input
+may have changed. When a match is found, bounded JSON and percent decoding
+projects forbidden cuts back to their source positions, including nested atoms.
+Exhaustion blocks the file.
 Labels are safe ASCII, at most 64 bytes. Raw accumulator, physical-line and core-owned intermediate
 buffers use `zeroize`. The standard-library reader buffer is not zeroized; the
 dependency-free kernel attempts best-effort Drop wiping only, which may be
@@ -69,14 +71,22 @@ are ambiguous string boundaries. Nested/orphan/mismatched/unterminated markers,
 non-key-shaped multiline bodies and explicit drops overlapping PEM spans fail
 with value-free `PemBoundary`; over-limit payloads fail with `Budget`. JSONL
 strings containing escaped multiline keys retain their surrounding record bytes.
-The final guard is an intentional security improvement over legacy marker-collision behavior. The
-count reports replacements, plus separate final-guard dropped-line telemetry.
-Binary input, CRLF and absence of a final newline are supported.
+For valid JSON records, env assignments are matched inside decoded strings and only the
+mapped value bytes are replaced. Escaped quotes, encoded whitespace and Unicode escapes do
+not expose JSON delimiters or unrelated text to the plain-text regex. The rest of the record
+keeps its original byte spelling. Adjacent quoted and bare fragments and escaped spaces
+belong to the same value. Ambiguous quotes or escapes (including a dangling backslash or
+escaped line break), unpaired JSON surrogates, and assignments in member names fail closed
+with `JsonBoundary`. PEM and literal redaction must preserve structure and exact member
+names; no rewrite or fallback may invalidate or drop a valid JSON record. Non-JSON lines
+retain legacy byte semantics. The replacement count and final-guard
+line-drop count are reported separately. Binary input, CRLF and an unterminated final line
+are supported.
 
 An error invalidates **all** partial output. Never upload/replace from that sink.
-Success is not verification: rescan the complete output, drop offending lines on
-one fallback pass, then rescan again; still-detected, partial or failed scans are
-blocked. Whole-output scanning is essential for cross-line needles and detector
+Success is not verification: rescan the complete output, then try one line-drop fallback
+and rescan again. If an offending line is a valid JSON record, that fallback blocks the
+file instead of removing the record. Still-detected, partial or failed scans are blocked. Whole-output scanning is essential for cross-line needles and detector
 completeness. Core grants no upload/delete token. G owns stable source snapshots,
 timestamp restoration and atomic replacement, and selects metadata-only dry-run
 before constructing writable resources. Config loading alone is not an end-to-end

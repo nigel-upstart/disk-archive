@@ -464,6 +464,8 @@ version = "0.1.0"
 dependencies = [
  "disk-archive-verified",
  "regex",
+ "serde",
+ "serde_json",
  "zeroize",
 ]
 

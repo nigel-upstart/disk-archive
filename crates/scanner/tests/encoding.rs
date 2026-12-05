@@ -838,8 +838,11 @@ fn redact_or_block(
         .map_err(|_| "plan finish")?
         .redact(input, &mut *output)
     {
-        // The archiver maps every redaction error to a blocked file.
-        Err(disk_archive_core::redaction::RedactError::EscapeBoundary) => Ok(None),
+        // The archiver maps both literal and JSONL boundary errors to blocking.
+        Err(
+            disk_archive_core::redaction::RedactError::EscapeBoundary
+            | disk_archive_core::redaction::RedactError::JsonBoundary,
+        ) => Ok(None),
         Err(_) => Err("redact".into()),
         Ok(_) => Ok(Some(output)),
     }
@@ -1007,5 +1010,22 @@ fn one_source_span_is_reported_once_across_decode_branches()
         assert_eq!(callbacks, 1);
         assert_eq!(summary.findings, 1);
     }
+    Ok(())
+}
+
+#[test]
+fn unchanged_capture_cannot_certify_a_decoded_match_at_a_carrier_edge()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = RulesDatabase::from_rules(vec![Rule::new(RuleSyntax::new(
+        "fixture.decoded-edge",
+        "Synthetic decoded boundary",
+        r"(?:\Akey=[^\n]{0,64}|key=)(?P<TOKEN>demo_[a-z0-9]{16})",
+    ))])?;
+    let scanner = Scanner::new(db, Limits::default())?;
+    let input = b"header!\n%6bey=%64emo_abcd1234efgh5678 key=demo_ijkl1234mnop5678 !\n";
+    assert_eq!(
+        scanner.scan(input.as_slice(), |_| Ok(())),
+        Err(ScanError::UnsupportedEncoding)
+    );
     Ok(())
 }

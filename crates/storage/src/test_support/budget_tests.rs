@@ -69,6 +69,8 @@ async fn cloned_preparers_share_disk_quota_and_cancel_waiters() -> TestResult {
     assert_eq!(prep.reserved_disk_bytes(), 65_536);
     drop(upload);
     assert_eq!(prep.reserved_disk_bytes(), 0);
+    // The exact shared peak saw one held unit; the cancelled waiter never counted.
+    assert_eq!(prep.peak_reserved_disk_bytes(), 65_536);
     let mut invalid = preparer_options(&work);
     invalid.disk_budget = 0;
     assert!(UploadPreparer::new(invalid, BlockingPool::new(1)?).is_err());

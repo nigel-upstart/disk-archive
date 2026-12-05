@@ -28,10 +28,9 @@ fn a_later_replacement_cannot_split_an_escape() -> TestResult {
 fn the_first_and_later_passes_share_the_search_budget() -> TestResult {
     let line = br#"{"v":"\u0041 synthetic-value other-value"}"#;
     let raws = ["synthetic-value", "other-value"];
-    let original_work = raws
-        .iter()
-        .map(|raw| (line.len() - raw.len() + 1) * raw.len())
-        .sum();
+    // The original, including its projected cut table, fits this allowance.
+    // The next needle's match against the edited line needs another table.
+    let original_work = line.len() * 5;
     let mut builder = PlanBuilder::new(Limits {
         max_escape_search_work: original_work,
         ..Limits::default()
@@ -238,5 +237,76 @@ fn reduced_literal_buffer_cap_bounds_copy_traffic_before_amplification() -> Test
             Err(RedactError::Budget)
         );
     }
+    Ok(())
+}
+
+#[test]
+fn a_literal_edit_cannot_split_a_nested_escape() -> TestResult {
+    let mut builder = PlanBuilder::new(Limits::default()).map_err(|_| "limits")?;
+    builder
+        .push(&FindingRaw {
+            label: "fixture",
+            raw: "u0064emo_%31%32",
+        })
+        .map_err(|_| "finding")?;
+    let plan = builder.finish([]).map_err(|_| "plan")?;
+    let input = br#"{"outer":"{\"value\":\"\\u0064emo_%31%32\"}"}"#;
+    let mut output = Vec::new();
+    assert_eq!(
+        plan.redact(input.as_slice(), &mut output),
+        Err(RedactError::EscapeBoundary)
+    );
+    assert_eq!(output.len(), 0);
+    Ok(())
+}
+
+#[test]
+fn invalid_escape_introducers_do_not_spend_the_alignment_budget() -> TestResult {
+    let mut builder = PlanBuilder::new(Limits {
+        max_escape_search_work: 1,
+        ..Limits::default()
+    })
+    .map_err(|_| "limits")?;
+    builder
+        .push(&FindingRaw {
+            label: "fixture",
+            raw: "synthetic-value",
+        })
+        .map_err(|_| "finding")?;
+    let plan = builder.finish([]).map_err(|_| "plan")?;
+    let input = br"literal percent % and invalid backslash \q";
+    let mut output = Vec::new();
+    assert_eq!(
+        plan.redact(input.as_slice(), &mut output)
+            .map_err(|_| "redact")?
+            .replacements,
+        0
+    );
+    assert!(output.as_slice().eq(input));
+    Ok(())
+}
+
+#[test]
+fn absent_needles_only_charge_bytes_compared() -> TestResult {
+    let mut builder = PlanBuilder::new(Limits::default()).map_err(|_| "limits")?;
+    for letter in ['f', 'g', 'h', 'i'] {
+        let raw = letter.to_string().repeat(40);
+        builder
+            .push(&FindingRaw {
+                label: "fixture",
+                raw: &raw,
+            })
+            .map_err(|_| "finding")?;
+    }
+    let plan = builder.finish([]).map_err(|_| "plan")?;
+    let line = format!(r#"{{"v":"\u0041{}"}}"#, "x".repeat(1_048_000));
+    let mut output = Vec::new();
+    assert_eq!(
+        plan.redact(line.as_bytes(), &mut output)
+            .map_err(|_| "redact")?
+            .replacements,
+        0
+    );
+    assert!(output.as_slice().eq(line.as_bytes()));
     Ok(())
 }

@@ -87,45 +87,133 @@ pub fn replace_all_bounded(
     needles: &NeedleSet,
     max_bytes: usize,
 ) -> Result<(Vec<u8>, usize), RedactionLimit> {
-    replace_all_bounded_guarded(line, needles, max_bytes, |_, _| Ok(()))
+    replace_passes(line, needles, max_bytes, None, |_, _| {
+        Ok::<_, AlignedError>(())
+    })
+    .map_err(|_| RedactionLimit)
 }
 
-/// Bounded replacement with a check on the current input and actual needle
-/// before each pass that follows an earlier substitution. The caller checks
-/// the original line separately.
+/// Why an atom-aligned replacement produced no output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlignedError {
+    /// Same failure as [`replace_all_bounded`].
+    Limit,
+    /// A match started or ended at a forbidden cut of the original line.
+    Split,
+}
+
+/// [`replace_all_bounded`] with identical output, except that any match whose start or
+/// end index is forbidden in the original line fails instead of editing. `forbidden[i]`
+/// forbids a cut immediately before original byte `i`; the line end is always allowed and
+/// marker bytes are unconstrained. Callers use this to keep encoded atoms intact.
 ///
 /// # Errors
-/// Returns a size or allocation error, or the error from the pass check.
-pub fn replace_all_bounded_guarded<E: From<RedactionLimit>>(
+/// [`AlignedError::Limit`] as for [`replace_all_bounded`]; [`AlignedError::Split`] when a
+/// mask has the wrong length or any pass would cut a forbidden index.
+pub fn replace_all_bounded_aligned(
     line: &[u8],
     needles: &NeedleSet,
     max_bytes: usize,
+    forbidden: &[bool],
+) -> Result<(Vec<u8>, usize), AlignedError> {
+    replace_passes(line, needles, max_bytes, Some(forbidden), |_, _| Ok(()))
+}
+
+/// Bounded replacement with optional original cut constraints and a check on
+/// the current input and actual needle after any earlier substitution.
+/// The caller checks overlapping occurrences in the original line separately.
+///
+/// # Errors
+/// Returns a limit or invalid cut error, or the error from the pass check.
+pub fn replace_all_bounded_guarded<E: From<AlignedError>>(
+    line: &[u8],
+    needles: &NeedleSet,
+    max_bytes: usize,
+    forbidden: Option<&[bool]>,
+    check_pass: impl FnMut(&[u8], &[u8]) -> Result<(), E>,
+) -> Result<(Vec<u8>, usize), E> {
+    replace_passes(line, needles, max_bytes, forbidden, check_pass)
+}
+
+// Track the cut mask through every sequential pass so later needles cannot split an
+// atom that survived earlier passes. Marker bytes come from the kernel, not the line.
+fn replace_passes<E: From<AlignedError>>(
+    line: &[u8],
+    needles: &NeedleSet,
+    max_bytes: usize,
+    forbidden: Option<&[bool]>,
     mut check_pass: impl FnMut(&[u8], &[u8]) -> Result<(), E>,
 ) -> Result<(Vec<u8>, usize), E> {
+    if forbidden.is_some_and(|mask| mask.len() != line.len()) {
+        return Err(AlignedError::Split.into());
+    }
+    let limit = |_| AlignedError::Limit;
     let mut output = WipeBuffer(Vec::new());
-    append_bounded(&mut output.0, line, max_bytes)?;
+    append_bounded(&mut output.0, line, max_bytes).map_err(limit)?;
+    let mut mask = match forbidden {
+        Some(forbidden) => Some(copy_mask(forbidden)?),
+        None => None,
+    };
     let mut count = 0_usize;
     for (needle, replacement) in &needles.0 {
         if count != 0 {
             check_pass(&output.0, needle)?;
         }
         let mut rest = output.0.as_slice();
+        let mut offset = 0_usize;
         let mut next = WipeBuffer(Vec::new());
+        let mut next_mask = Vec::new();
         while let Some(pos) = rest
             .windows(needle.len())
             .position(|window| window == needle)
         {
-            let head = rest.get(..pos).ok_or(RedactionLimit)?;
-            let tail = rest.get(pos + needle.len()..).ok_or(RedactionLimit)?;
-            append_bounded(&mut next.0, head, max_bytes)?;
-            append_bounded(&mut next.0, replacement, max_bytes)?;
+            let head = rest.get(..pos).ok_or(AlignedError::Limit)?;
+            let tail = rest.get(pos + needle.len()..).ok_or(AlignedError::Limit)?;
+            let start = offset + pos;
+            if let Some(mask) = &mask {
+                // Verus builds this crate before Rust 2024, so no let chains.
+                if mask.get(start) != Some(&false)
+                    || mask.get(start + needle.len()).is_some_and(|&cut| cut)
+                {
+                    return Err(AlignedError::Split.into());
+                }
+            }
+            append_bounded(&mut next.0, head, max_bytes).map_err(limit)?;
+            append_bounded(&mut next.0, replacement, max_bytes).map_err(limit)?;
+            if let Some(mask) = &mask {
+                // Output bounds were checked above; the mask mirrors that length.
+                extend_mask(&mut next_mask, mask.get(offset..start))?;
+                next_mask
+                    .try_reserve_exact(replacement.len())
+                    .map_err(|_| AlignedError::Limit)?;
+                next_mask.resize(next_mask.len() + replacement.len(), false);
+            }
             rest = tail;
+            offset += pos + needle.len();
             count = count.saturating_add(1);
         }
-        append_bounded(&mut next.0, rest, max_bytes)?;
+        append_bounded(&mut next.0, rest, max_bytes).map_err(limit)?;
         output = next;
+        if let Some(mask) = &mut mask {
+            extend_mask(&mut next_mask, mask.get(offset..))?;
+            *mask = next_mask;
+        }
     }
     Ok((std::mem::take(&mut output.0), count))
+}
+
+fn copy_mask(mask: &[bool]) -> Result<Vec<bool>, AlignedError> {
+    let mut copy = Vec::new();
+    extend_mask(&mut copy, Some(mask))?;
+    Ok(copy)
+}
+
+fn extend_mask(mask: &mut Vec<bool>, bytes: Option<&[bool]>) -> Result<(), AlignedError> {
+    let bytes = bytes.ok_or(AlignedError::Limit)?;
+    mask.try_reserve_exact(bytes.len())
+        .map_err(|_| AlignedError::Limit)?;
+    mask.extend_from_slice(bytes);
+    Ok(())
 }
 
 fn json_escaped(raw: &str) -> Vec<u8> {
@@ -198,28 +286,21 @@ impl NeedleSet {
         Ok(Self(entries))
     }
 
-    /// Visit every overlapping occurrence of each actual replacement needle,
-    /// bounding search work before invoking the visitor. The visitor receives
-    /// source byte ranges only; needle contents remain owned by this set.
-    ///
-    /// Returns `Ok(false)` when the visitor rejects a range and `Err` when the
-    /// search-work budget is exhausted.
+    /// Visit every overlapping occurrence of each actual replacement needle.
+    /// The visitor receives byte ranges and the remaining allowance.
     ///
     /// # Errors
-    ///
-    /// Returns [`RedactionLimit`] for an empty needle or exhausted work.
-    pub fn visit_occurrences_bounded(
+    /// Returns a converted [`RedactionLimit`] on exhaustion or propagates a visitor error.
+    pub fn visit_occurrences_bounded<E: From<RedactionLimit>>(
         &self,
         line: &[u8],
         remaining: &mut usize,
-        mut visit: impl FnMut(usize, usize) -> bool,
-    ) -> Result<bool, RedactionLimit> {
+        mut visit: impl FnMut(usize, usize, &mut usize) -> Result<(), E>,
+    ) -> Result<(), E> {
         for (needle, _) in &self.0 {
-            if !visit_overlapping_bounded(line, needle, remaining, &mut visit)? {
-                return Ok(false);
-            }
+            visit_overlapping_bounded(line, needle, remaining, &mut visit)?;
         }
-        Ok(true)
+        Ok(())
     }
 
     /// Whether any supplied literal needle remains.
@@ -243,27 +324,36 @@ impl NeedleSet {
     }
 }
 
-/// Visit one needle's overlapping ranges. Charge its length per examined
-/// window and check the cap before comparing another window.
+/// Visit one needle's overlapping ranges. Charge each compared byte and
+/// share the remaining allowance with the visitor.
 ///
 /// # Errors
-/// Returns [`RedactionLimit`] for an empty needle or exhausted work.
-pub fn visit_overlapping_bounded(
+/// Returns a converted [`RedactionLimit`] for an empty needle or exhausted work,
+/// or propagates a visitor error.
+pub fn visit_overlapping_bounded<E: From<RedactionLimit>>(
     line: &[u8],
     needle: &[u8],
     remaining: &mut usize,
-    mut visit: impl FnMut(usize, usize) -> bool,
-) -> Result<bool, RedactionLimit> {
+    mut visit: impl FnMut(usize, usize, &mut usize) -> Result<(), E>,
+) -> Result<(), E> {
     if needle.is_empty() {
-        return Err(RedactionLimit);
+        return Err(RedactionLimit.into());
     }
     for (start, window) in line.windows(needle.len()).enumerate() {
-        *remaining = remaining.checked_sub(needle.len()).ok_or(RedactionLimit)?;
-        if window == needle && !visit(start, start + needle.len()) {
-            return Ok(false);
+        // Do not compare beyond the remaining allowance, even for a long common prefix.
+        let mismatch = window
+            .iter()
+            .zip(needle)
+            .take(*remaining)
+            .position(|(input, expected)| input != expected);
+        if let Some(prefix) = mismatch {
+            *remaining -= prefix + 1;
+            continue;
         }
+        *remaining = remaining.checked_sub(needle.len()).ok_or(RedactionLimit)?;
+        visit(start, start + needle.len(), remaining)?;
     }
-    Ok(true)
+    Ok(())
 }
 
 /// Unbounded reference/test API; production must use `replace_all_bounded`.
@@ -381,6 +471,43 @@ mod tests {
     }
 
     #[test]
+    fn aligned_replacement_tracks_forbidden_cuts_across_passes() -> Result<(), NeedleError> {
+        let set = NeedleSet::from_findings(&[
+            FindingRaw {
+                label: "long",
+                raw: "abcdefgh",
+            },
+            FindingRaw {
+                label: "short",
+                raw: "uvwxyz",
+            },
+        ])?;
+        let line = b"abcdefgh-uvwxyz";
+        let only = |cut: usize| (0..line.len()).map(|i| i == cut).collect::<Vec<_>>();
+        assert_eq!(
+            replace_all_bounded_aligned(line, &set, 64, &[false; 15]),
+            replace_all_bounded(line, &set, 64).map_err(|_| AlignedError::Limit)
+        );
+        // Index 9 starts the second needle; the first pass shifts it before the check.
+        // Index 8 ends the first needle.
+        for cut in [9, 8] {
+            assert_eq!(
+                replace_all_bounded_aligned(line, &set, 64, &only(cut)),
+                Err(AlignedError::Split)
+            );
+        }
+        assert_eq!(
+            replace_all_bounded_aligned(line, &set, 64, &[false; 14]),
+            Err(AlignedError::Split)
+        );
+        assert_eq!(
+            replace_all_bounded_aligned(line, &set, 1, &[false; 15]),
+            Err(AlignedError::Limit)
+        );
+        Ok(())
+    }
+
+    #[test]
     fn multiline_longest_and_first_label() -> Result<(), NeedleError> {
         let set = NeedleSet::from_findings(&[
             FindingRaw {
@@ -410,15 +537,15 @@ mod tests {
         }])?;
         let mut ranges = Vec::new();
         assert_eq!(
-            set.visit_occurrences_bounded(b"%%%%%%%%", &mut 18, |start, end| {
+            set.visit_occurrences_bounded(b"%%%%%%%%", &mut 18, |start, end, _| {
                 ranges.push((start, end));
-                true
+                Ok::<_, RedactionLimit>(())
             }),
-            Ok(true)
+            Ok(())
         );
         assert_eq!(ranges, [(0, 6), (1, 7), (2, 8)]);
         assert_eq!(
-            set.visit_occurrences_bounded(&vec![b'%'; 1_048_576], &mut 64, |_, _| true),
+            set.visit_occurrences_bounded(b"%%%%%%%%%%%%%%%%%%", &mut 64, |_, _, _| Ok(())),
             Err(RedactionLimit)
         );
         Ok(())

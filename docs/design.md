@@ -119,8 +119,10 @@ For each line, first resume any active PEM block, then apply literal replacement
 inline private-key spans with the legacy marker (the inline gap is at most 20,000 bytes and does
 not cross LF), applies unmatched BEGIN handling using `pem::begin`, and processes the legacy
 environment-assignment pattern. `PemState` retains multiline state and discards content through
-the first END. Inline matching and environment assignment regexes belong to core, not the pure
-state primitive. Use the sanitized Python goldens for ordering and boundary parity.
+the first END. Inline matching and environment assignment handling belong to core, not the pure
+state primitive. Valid JSON records match env assignments within decoded strings, mapping each
+value back to its exact source bytes; the legacy byte regex remains for plain text. Use the
+sanitized Python goldens for legacy ordering and boundary parity.
 
 Run `guard_line` **after every other transformation**. If a supplied literal needle remains,
 drop the line; emit the line marker only if that marker is also safe, otherwise emit empty
@@ -128,8 +130,10 @@ bytes. Even newline could be part of a needle, so newline is not an unconditiona
 The proved postcondition is per-line: no supplied literal occurs in the emitted line. Joining
 lines can create a cross-boundary needle, and the supplied set does not cover undiscovered
 secrets. The mandatory whole-output detector re-scan therefore remains part of acceptance. On
-remaining findings, drop offending lines and re-scan once more; anything still detected is
-`blocked`, never uploaded or deleted. Empty/truncated/error scans cannot masquerade as clean.
+remaining findings, try a line-drop fallback and re-scan once more. The core rejects attempts
+to drop or invalidate valid JSON records, including through the literal guard; these and
+anything still detected are `blocked`, never uploaded or deleted. Empty/truncated/error scans
+cannot masquerade as clean.
 
 Redaction stays irreversible. `crates/sealing` provides an authenticated, recoverable
 alternative for flagged spans, but it is not wired into the pipeline. Enabling it
