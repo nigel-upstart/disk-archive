@@ -142,6 +142,25 @@ including atoms the decoding branch left untouched, block instead of producing
 an invalid escape that a secret-only verification scan would accept. The check
 is charged to the carrier decode budget.
 
+Other records can contain the same spelling where no rule fires, so the scanner
+check alone cannot protect the whole file. Core redaction checks every actual
+literal-kernel needle on the original line, including JSON/control escapes and
+line pieces. Each pass after a substitution also checks its needle against the
+current line because the previous marker can create a new occurrence. Any
+occurrence that starts or ends inside a valid JSON escape or `%XX` atom fails,
+including overlapping occurrences and atoms exposed by nested decoding.
+Original JSONL atom cuts return `JsonBoundary`. The additional alignment
+checks return `EscapeBoundary`. The guard builds projected cuts only after
+a match and skips comparison when no valid escape exists.
+Actual compared bytes and projection work share a per-line budget independent
+of the literal copy budget. Exhaustion fails with `RedactError::Budget`. The
+archiver maps either error, like every redaction error, to a blocked file.
+
+A decoded full match touching a carrier edge blocks, as for raw matches: the
+edge may supply a `^`, `\A` or word boundary that the full input lacks. Each
+(rule, source span) is reported once per root carrier, even when several
+decode branches reach it; every decoded match is still checked.
+
 Unchanged captures retain the stricter existing proof: their exact source range
 must be an actual nonoverlapping raw match's secret capture under the same rule.
 Every raw full match examined must be interior to the carrier. Changed context
@@ -152,7 +171,8 @@ non-graphic source bytes, literal double quotes (which could cross JSON fields),
 budgets remain conservative retention cases. There is no general decoded-offset
 redaction or completeness claim.
 
-The shared pipeline seam is unchanged for #38 (PEM bounds) and #41 (encryption):
+The shared pipeline seam is unchanged for #38 (PEM bounds) and #41 (encryption),
+except for the additive `RedactError::EscapeBoundary` variant:
 scanner callbacks borrow **source bytes to remove**, never decoded values;
 `byte_range()` addresses the original input and `line()` is its physical line.
 Partial callback output has no authority after any scan error. Whole rewritten

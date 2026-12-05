@@ -12,6 +12,7 @@ use disk_archive_verified::needles;
 use regex::bytes::Regex;
 use zeroize::Zeroizing;
 
+mod escapes;
 mod json;
 mod pem;
 
@@ -44,6 +45,8 @@ pub struct Limits {
     pub max_derived_needles: usize,
     /// Logical bytes copied by the literal kernel per input line (not CPU instructions).
     pub max_literal_copy_bytes: usize,
+    /// Byte comparisons and escape projection work per input line.
+    pub max_escape_search_work: usize,
     /// Number of line numbers in the fallback pass.
     pub max_drop_lines: usize,
 }
@@ -58,6 +61,7 @@ impl Default for Limits {
             max_finding_bytes: 262_144,
             max_derived_needles: 256,
             max_literal_copy_bytes: 67_108_864,
+            max_escape_search_work: 134_217_728,
             max_drop_lines: 4096,
         }
     }
@@ -72,12 +76,20 @@ pub enum RedactError {
     Invalid,
     /// Ambiguous, mismatched, overlapping, or unterminated PEM boundaries.
     PemBoundary,
+    /// A needle occurrence would split a JSON or percent escape.
+    EscapeBoundary,
     /// Unsupported JSON escapes, ambiguous edits, or a change to the record structure.
     JsonBoundary,
     /// Read failed; partial output must be discarded.
     Read,
     /// Write failed; partial output must be discarded.
     Write,
+}
+
+impl From<needles::RedactionLimit> for RedactError {
+    fn from(_: needles::RedactionLimit) -> Self {
+        Self::Budget
+    }
 }
 
 struct OwnedFinding {
@@ -108,6 +120,7 @@ impl PlanBuilder {
             limits.max_finding_bytes,
             limits.max_derived_needles,
             limits.max_literal_copy_bytes,
+            limits.max_escape_search_work,
             limits.max_drop_lines,
         ]
         .contains(&0)
@@ -323,6 +336,7 @@ impl RedactionPlan {
         original: &[u8],
         is_json: bool,
     ) -> Result<(Zeroizing<Vec<u8>>, u64), RedactError> {
+        let mut work = self.limits.max_escape_search_work;
         if is_json {
             // Find and redact env values before literal edits can alter an
             // assignment name or cut through its value boundary.
@@ -333,16 +347,13 @@ impl RedactionPlan {
             // A literal edit must not leave a partial escape atom, such as the
             // `u0041` tail of `\u0041`, that still parses as different text.
             let forbidden = json::forbidden_cuts(&env_redacted)?;
-            let (line, literal_count) = needles::replace_all_bounded_aligned(
+            let (line, literal_count) = escapes::replace(
                 &env_redacted,
                 &self.needles,
                 self.literal_output_limit,
-                &forbidden,
-            )
-            .map_err(|err| match err {
-                needles::AlignedError::Limit => RedactError::Budget,
-                needles::AlignedError::Split => RedactError::JsonBoundary,
-            })?;
+                Some(&forbidden),
+                &mut work,
+            )?;
             let line = Zeroizing::new(line);
             json::require_same_structure(original, &line)?;
             let literal_count = u64::try_from(literal_count).map_err(|_| RedactError::Budget)?;
@@ -353,9 +364,13 @@ impl RedactionPlan {
                     .ok_or(RedactError::Budget)?,
             ))
         } else {
-            let (line, literal_count) =
-                needles::replace_all_bounded(line, &self.needles, self.literal_output_limit)
-                    .map_err(|_| RedactError::Budget)?;
+            let (line, literal_count) = escapes::replace(
+                line,
+                &self.needles,
+                self.literal_output_limit,
+                None,
+                &mut work,
+            )?;
             let line = Zeroizing::new(line);
             let literal_count = u64::try_from(literal_count).map_err(|_| RedactError::Budget)?;
             let (line, env_count) = self.redact_plain_env(&line)?;

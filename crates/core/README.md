@@ -27,6 +27,7 @@ Required: `DISK_ARCHIVE_BUCKET`, `DISK_ARCHIVE_PREFIX`. Optional:
 | `MAX_FINDING_BYTES` | 256 KiB total raw UTF-8; max 1 MiB |
 | `MAX_DERIVED_NEEDLES` | 256 conservative candidates; max 1024 |
 | `MAX_LITERAL_COPY_BYTES` | 64 MiB literal copy traffic per line; max 1 GiB |
+| `MAX_ESCAPE_SEARCH_WORK` | 128 MiB of escape-alignment work per line; max 1 GiB |
 | `MAX_DROP_LINES` | 4096; max 65536 |
 
 All budgets are positive. Empty optional values are invalid. Relative setting
@@ -48,6 +49,11 @@ The literal intermediate cap is additionally reduced to copy_budget/(candidates+
 one initial copy plus one rebuild per needle cannot exceed the logical literal
 copy-traffic budget. An input/output exceeding that reduced cap blocks. This is
 not a CPU-instruction/time theorem or a budget for regex work/comparison lengths.
+Escape alignment uses its own shared per-line budget before literal replacement.
+It charges compared bytes in the original line and in later passes whose input
+may have changed. When a match is found, bounded JSON and percent decoding
+projects forbidden cuts back to their source positions, including nested atoms.
+Exhaustion blocks the file.
 Labels are safe ASCII, at most 64 bytes. Raw accumulator, physical-line and core-owned intermediate
 buffers use `zeroize`. The standard-library reader buffer is not zeroized; the
 dependency-free kernel attempts best-effort Drop wiping only, which may be
