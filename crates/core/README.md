@@ -49,11 +49,19 @@ The literal intermediate cap is additionally reduced to copy_budget/(candidates+
 one initial copy plus one rebuild per needle cannot exceed the logical literal
 copy-traffic budget. An input/output exceeding that reduced cap blocks. This is
 not a CPU-instruction/time theorem or a budget for regex work/comparison lengths.
-Escape alignment uses its own shared per-line budget before literal replacement.
-It charges compared bytes in the original line and in later passes whose input
-may have changed. When a match is found, bounded JSON and percent decoding
-projects forbidden cuts back to their source positions, including nested atoms.
-Exhaustion blocks the file.
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:7872afd07324d04128dc09a5b3fd6a158190d59147434c723d358644c88c93b0 -->
+
+Literal replacement on every transformed line, JSON or non-JSON, uses escape
+alignment with a shared per-line budget. It charges compared bytes in the initial
+check and in later replacement passes whose input may have changed. When a match
+is found, bounded JSON and percent decoding projects forbidden cuts back to their
+source positions, including nested atoms. Exhaustion blocks the file.
+
+<!-- /coderabbit-ai-generated:v1 -->
+
 Labels are safe ASCII, at most 64 bytes. Raw accumulator, physical-line and core-owned intermediate
 buffers use `zeroize`. The standard-library reader buffer is not zeroized; the
 dependency-free kernel attempts best-effort Drop wiping only, which may be
@@ -78,10 +86,19 @@ keeps its original byte spelling. Adjacent quoted and bare fragments and escaped
 belong to the same value. Ambiguous quotes or escapes (including a dangling backslash or
 escaped line break), unpaired JSON surrogates, and assignments in member names fail closed
 with `JsonBoundary`. PEM and literal redaction must preserve structure and exact member
-names; no rewrite or fallback may invalidate or drop a valid JSON record. Non-JSON lines
-retain legacy byte semantics. The replacement count and final-guard
-line-drop count are reported separately. Binary input, CRLF and an unterminated final line
-are supported.
+names; no rewrite or fallback may invalidate or drop a valid JSON record.
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:27a80078a9a03d695b5569c950d3804fbc57a45789e6a20c5c443b47a07c51d2 -->
+
+On non-JSON lines, env assignments use legacy byte-oriented matching after literal
+replacement. Literal replacement also uses the escape alignment and budget described above.
+
+<!-- /coderabbit-ai-generated:v1 -->
+
+The replacement count and final-guard line-drop count are reported separately. Binary input,
+CRLF and an unterminated final line are supported.
 
 An error invalidates **all** partial output. Never upload/replace from that sink.
 Success is not verification: rescan the complete output, then try one line-drop fallback
