@@ -3,7 +3,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use disk_archive_core::config::{Config, ConfigError, Environment};
+use disk_archive_core::config::{Config, ConfigError, Environment, MetricsEndpoint};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 struct Temp(PathBuf);
@@ -80,6 +80,34 @@ fn ca_bundle_fallback_is_read_only_and_app_setting_wins() -> TestResult {
     assert!(!dir.0.join("environment.pem").exists());
     std::fs::write(&file, base(""))?;
     assert!(Config::load(Some(&file), &dir.0, &env(&[("AWS_CA_BUNDLE", "")])).is_err());
+    Ok(())
+}
+
+#[test]
+fn metrics_endpoint_is_separate_from_archive_validation() -> TestResult {
+    let dir = Temp::new()?;
+    std::fs::write(
+        dir.0.join(".env"),
+        base("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=http://localhost:3000/from-file"),
+    )?;
+    let base_override = env(&[("OTEL_EXPORTER_OTLP_ENDPOINT", "http://localhost:3001")]);
+    let config = Config::load(None, &dir.0, &base_override).map_err(|_| "config")?;
+    assert!(matches!(
+        config.metrics_endpoint,
+        Some(MetricsEndpoint::Signal(value)) if value == "http://localhost:3000/from-file"
+    ));
+    let signal_override = env(&[("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "invalid-endpoint")]);
+    let config = Config::load(None, &dir.0, &signal_override).map_err(|_| "config")?;
+    assert!(matches!(
+        config.metrics_endpoint,
+        Some(MetricsEndpoint::Signal(value)) if value == "invalid-endpoint"
+    ));
+    std::fs::write(dir.0.join(".env"), base(""))?;
+    let config = Config::load(None, &dir.0, &base_override).map_err(|_| "config")?;
+    assert!(matches!(
+        config.metrics_endpoint,
+        Some(MetricsEndpoint::Base(value)) if value == "http://localhost:3001"
+    ));
     Ok(())
 }
 

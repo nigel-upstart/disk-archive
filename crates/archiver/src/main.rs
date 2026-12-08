@@ -2,12 +2,12 @@
 
 use std::io::{Write as _, stderr, stdout};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use disk_archive::{
     Error,
     blocking::BlockingPool,
-    cli::{Arguments, USAGE, write_report},
+    cli::{Arguments, MetricsExport, RunMetrics, USAGE, finish_run},
     discovery,
     pipeline::{Options, Report, Services},
 };
@@ -46,6 +46,7 @@ fn entry() -> Result<(), Error> {
         )
         .map_err(|_| Error::Io);
     }
+    let started = Instant::now();
     let workers = arguments.workers.unwrap_or(config.workers);
     let options = Options {
         workers,
@@ -72,8 +73,16 @@ fn entry() -> Result<(), Error> {
         .enable_all()
         .build()
         .map_err(|_| Error::Worker)?;
-    let report = runtime.block_on(execute(config, options, arguments.profile))?;
-    write_report(&report, stdout().lock(), stderr().lock())
+    let report = runtime.block_on(execute(Arc::clone(&config), options, arguments.profile))?;
+    finish_run(
+        &report,
+        stdout().lock(),
+        stderr().lock(),
+        matches!(arguments.metrics_export, MetricsExport::OtlpHttp).then(|| RunMetrics {
+            endpoint: config.metrics_endpoint.as_ref(),
+            elapsed: started.elapsed(),
+        }),
+    )
 }
 
 async fn execute(

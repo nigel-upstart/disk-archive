@@ -10,17 +10,17 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
 };
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use disk_archive::{
     BlockReason, Error,
     blocking::BlockingPool,
-    cli::write_report,
+    cli::{RunMetrics, finish_run, write_report},
     pipeline::{self, Options, RetentionReason, Services},
     scanner::{Finding, ScanEngine, ScanReport},
     state::Row,
 };
-use disk_archive_core::config::{Config, Environment};
+use disk_archive_core::config::{Config, Environment, MetricsEndpoint};
 use disk_archive_metrics::Counters;
 use disk_archive_storage::{
     CancellationToken, ExpectedUpload, HeadEvidence, ObjectStore, PreparedUpload, StoreError,
@@ -30,6 +30,8 @@ use disk_archive_storage::{
 
 #[path = "support/encoding.rs"]
 mod native_encoding;
+#[path = "support/otlp.rs"]
+mod otlp;
 
 struct Fixture {
     _temp: tempfile::TempDir,
@@ -845,6 +847,126 @@ async fn mixed_retention_reports_only_static_reasons_without_changing_stdout()
     // A supplemental diagnostic sink that cannot accept writes must not fail the run.
     write_report(&report, std::io::sink(), &mut [] as &mut [u8])?;
     Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn otlp_receivers_preserve_archive_outcomes() -> Result<(), Box<dyn std::error::Error>> {
+    use disk_archive_storage::{SdkStore, StoreOptions, test_support::MockS3};
+    use http::StatusCode;
+    use tokio::net::TcpListener;
+
+    let mock = MockS3::start().await?;
+    let store_options = StoreOptions {
+        bucket: "synthetic-archive".into(),
+        multipart_threshold: 8 * 1_048_576,
+        part_size: 8 * 1_048_576,
+        concurrency: 1,
+        in_flight_bytes: 16 * 1_048_576,
+    };
+    let opts = options();
+    for (index, (enabled, reply)) in [
+        (false, None),
+        (true, Some(StatusCode::OK)),
+        (true, Some(StatusCode::SERVICE_UNAVAILABLE)),
+        (true, None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let fixture = otlp_archive_fixture(opts.max_file_bytes).await?;
+        let blocked = fixture.root.join("0.jsonl");
+        let oversized = fixture.root.join("1.jsonl");
+        let archived = fixture.root.join("2.jsonl");
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let base = format!("http://{}/collector", listener.local_addr()?);
+        let store = Arc::new(SdkStore::new(mock.client(), store_options.clone())?);
+        let services = fixture.services(store, Arc::new(SyntheticScanner))?;
+        let started = Instant::now();
+        let report = pipeline::run(
+            Arc::new(fixture.config()?),
+            opts,
+            services,
+            CancellationToken::new(),
+        )
+        .await?;
+        let elapsed = started.elapsed();
+        let (reply, idle_listener) = if enabled {
+            (Some(otlp::serve(listener, reply)), None)
+        } else {
+            (None, Some(listener))
+        };
+        let (stdout, stderr, finish_time) = BlockingPool::new(1)?
+            .run(&CancellationToken::new(), move || {
+                let mut stdout = Vec::new();
+                let mut stderr = Vec::new();
+                let endpoint = if index == 1 {
+                    MetricsEndpoint::Base(base.into())
+                } else {
+                    MetricsEndpoint::Signal(format!("{base}/custom").into())
+                };
+                let started = Instant::now();
+                finish_run(
+                    &report,
+                    &mut stdout,
+                    &mut stderr,
+                    enabled.then_some(RunMetrics {
+                        endpoint: Some(&endpoint),
+                        elapsed,
+                    }),
+                )?;
+                Ok((stdout, stderr, started.elapsed()))
+            })
+            .await?;
+        assert!(finish_time < Duration::from_secs(4));
+        assert_eq!(stdout, b"deleted=1 retained=2 namespace_conflicts=0\n");
+        assert_eq!(stderr, b"retention: blocked=1 budget=1\n");
+        assert_eq!(mock.source_put_attempts(), index + 1);
+        assert!(!tokio::fs::try_exists(&archived).await?);
+        assert_eq!(
+            tokio::fs::read(&blocked).await?,
+            b"\xffsynthetic-private-content"
+        );
+        assert!(tokio::fs::try_exists(&oversized).await?);
+
+        if let Some((mut requests, task)) = reply {
+            let request = tokio::time::timeout(Duration::from_secs(1), requests.recv())
+                .await?
+                .ok_or("receiver did not observe an OTLP request")?;
+            let path = if index == 1 {
+                "/collector/v1/metrics"
+            } else {
+                "/collector/custom"
+            };
+            otlp::assert_batch(&request, path, elapsed)?;
+            task.abort();
+            let _ = task.await;
+        }
+        if let Some(listener) = idle_listener {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                    .await
+                    .is_err()
+            );
+        }
+    }
+    mock.shutdown().await?;
+    Ok(())
+}
+
+async fn otlp_archive_fixture(max_file_bytes: u64) -> Result<Fixture, Box<dyn std::error::Error>> {
+    let fixture = Fixture::new(3)?;
+    tokio::fs::write(
+        fixture.root.join("0.jsonl"),
+        b"\xffsynthetic-private-content",
+    )
+    .await?;
+    tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(fixture.root.join("1.jsonl"))
+        .await?
+        .set_len(max_file_bytes + 1)
+        .await?;
+    Ok(fixture)
 }
 
 #[tokio::test]
