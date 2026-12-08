@@ -181,8 +181,8 @@ completed mutable run. A local Collector listening on `http://localhost:4318/v1/
 works with the default endpoint. Set `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` for a complete
 metrics URL or `OTEL_EXPORTER_OTLP_ENDPOINT` for a base URL. The metrics URL takes
 precedence, and the base URL gets `/v1/metrics` appended. Set either value in the selected
-`.env` file or override that setting in the process environment. Use an HTTP or HTTPS URL
-without user info, query parameters or a fragment. HTTPS uses system trust roots.
+`.env` file or override it with a non-empty value in the process environment. Use an HTTP
+or HTTPS URL without user info, query parameters or a fragment. HTTPS uses system trust roots.
 
 | Metric | Value |
 | --- | --- |

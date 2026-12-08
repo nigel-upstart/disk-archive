@@ -96,13 +96,30 @@ fn metrics_endpoint_is_separate_from_archive_validation() -> TestResult {
         config.metrics_endpoint,
         Some(MetricsEndpoint::Signal(value)) if value == "http://localhost:3000/from-file"
     ));
+    let empty_signal = env(&[("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "")]);
+    let config = Config::load(None, &dir.0, &empty_signal).map_err(|_| "config")?;
+    assert!(matches!(
+        config.metrics_endpoint,
+        Some(MetricsEndpoint::Signal(value)) if value == "http://localhost:3000/from-file"
+    ));
     let signal_override = env(&[("OTEL_EXPORTER_OTLP_METRICS_ENDPOINT", "invalid-endpoint")]);
     let config = Config::load(None, &dir.0, &signal_override).map_err(|_| "config")?;
     assert!(matches!(
         config.metrics_endpoint,
         Some(MetricsEndpoint::Signal(value)) if value == "invalid-endpoint"
     ));
-    std::fs::write(dir.0.join(".env"), base(""))?;
+    std::fs::write(
+        dir.0.join(".env"),
+        base(
+            "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=\nOTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:3002",
+        ),
+    )?;
+    let empty_base = env(&[("OTEL_EXPORTER_OTLP_ENDPOINT", "")]);
+    let config = Config::load(None, &dir.0, &empty_base).map_err(|_| "config")?;
+    assert!(matches!(
+        config.metrics_endpoint,
+        Some(MetricsEndpoint::Base(value)) if value == "http://localhost:3002"
+    ));
     let config = Config::load(None, &dir.0, &base_override).map_err(|_| "config")?;
     assert!(matches!(
         config.metrics_endpoint,

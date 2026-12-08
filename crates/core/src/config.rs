@@ -130,9 +130,13 @@ impl Config {
             environment
                 .0
                 .get(std::ffi::OsStr::new(key))
-                .cloned()
-                .or_else(|| file_value.map(OsString::from))
                 .filter(|value| !value.is_empty())
+                .cloned()
+                .or_else(|| {
+                    file_value
+                        .filter(|value| !value.is_empty())
+                        .map(OsString::from)
+                })
         });
         let [signal, base] = metrics_endpoint;
         Self::from_values(
