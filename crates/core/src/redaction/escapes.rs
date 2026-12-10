@@ -203,7 +203,10 @@ fn json_atom(line: &[u8]) -> Option<(u8, usize)> {
         b'u' => {
             let unit = unicode_unit(line)?;
             let width = if (0xd800..=0xdbff).contains(&unit)
-                && line.get(6..).and_then(unicode_unit).is_some()
+                && line
+                    .get(6..)
+                    .and_then(unicode_unit)
+                    .is_some_and(|low| (0xdc00..=0xdfff).contains(&low))
             {
                 12
             } else {
@@ -325,6 +328,10 @@ mod tests {
         assert_eq!(
             check(&[r"\ude00 trailing"], br"x \ude00 trailing", 10_000),
             Ok(())
+        );
+        assert_eq!(
+            check(&["u0064fixture"], br"x \ud800\u005cu0064fixture", 10_000),
+            Err(RedactError::EscapeBoundary)
         );
     }
 }
