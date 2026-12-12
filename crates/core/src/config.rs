@@ -171,6 +171,7 @@ impl Config {
             "MAX_FINDING_BYTES",
             "MAX_DERIVED_NEEDLES",
             "MAX_LITERAL_COPY_BYTES",
+            "MAX_ESCAPE_SEARCH_WORK",
             "MAX_DROP_LINES",
         ];
         if values.keys().any(|k| {
@@ -231,6 +232,11 @@ impl Config {
                 max_literal_copy_bytes: settings.size(
                     "MAX_LITERAL_COPY_BYTES",
                     67_108_864,
+                    1_073_741_824,
+                )?,
+                max_escape_search_work: settings.size(
+                    "MAX_ESCAPE_SEARCH_WORK",
+                    134_217_728,
                     1_073_741_824,
                 )?,
                 max_drop_lines: settings.size("MAX_DROP_LINES", 4096, 65_536)?,

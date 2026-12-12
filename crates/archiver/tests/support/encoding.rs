@@ -203,6 +203,10 @@ async fn escaped_spans_preserve_records_and_unmapped_inputs_retain_originals()
     let blocked = [
         // Missing metadata cannot excuse a transformed secret, even after callbacks.
         format!("{}{{\"hidden\":\"{unicode}\"}}\n", "x%20".repeat(4097)).into_bytes(),
+        // Carrier budget exhaustion remains a file-level failure. Short
+        // physical lines join into one NUL-bearing carrier, so this exercises
+        // the carrier limit rather than the physical-line limit.
+        b"a\0\n".repeat(400_000),
         // Carrier budget exhaustion remains a file-level failure.
         vec![b'A'; disk_archive_scanner::Limits::default().line_bytes + 1],
         // A doubled-backslash needle variant would start inside the preceding
@@ -213,6 +217,14 @@ async fn escaped_spans_preserve_records_and_unmapped_inputs_retain_originals()
         )
         .into_bytes(),
     ];
+    assert_eq!(
+        scanner.scan(blocked[1].as_slice(), |_| Ok(())),
+        Err(disk_archive_scanner::ScanError::Budget)
+    );
+    assert_eq!(
+        scanner.scan(blocked[2].as_slice(), |_| Ok(())),
+        Err(disk_archive_scanner::ScanError::LineTooLarge)
+    );
     tokio::fs::write(fixture.root.join("safe.jsonl"), safe).await?;
     for (index, input) in blocked.iter().enumerate() {
         tokio::fs::write(fixture.root.join(format!("blocked-{index}.jsonl")), input).await?;
@@ -245,9 +257,31 @@ async fn escaped_spans_preserve_records_and_unmapped_inputs_retain_originals()
         report
             .retention
             .count(RetentionReason::BlockedAt(BlockReason::ScanBounds)),
-        1
+        2
     );
     assert_eq!(mock.source_put_attempts(), 1);
+    assert_blocked_files_remain(&fixture, &blocked).await?;
+    let pool = BlockingPool::new(1)?;
+    let database = fixture.work.join("state.sqlite");
+    let rows = pool
+        .run(&CancellationToken::new(), move || read_rows(database))
+        .await?;
+    let deleted = rows
+        .iter()
+        .filter(|row| row.status == disk_archive::state::Status::Deleted)
+        .collect::<Vec<_>>();
+    assert_eq!(deleted.len(), 1);
+    for row in deleted {
+        verify_redacted_object(&mock, row, &expected, &scanner).await?;
+    }
+    mock.shutdown().await?;
+    Ok(())
+}
+
+async fn assert_blocked_files_remain(
+    fixture: &Fixture,
+    blocked: &[Vec<u8>],
+) -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(fixture.remaining()?, blocked.len());
     for (index, input) in blocked.iter().enumerate() {
         assert!(
@@ -269,13 +303,6 @@ async fn escaped_spans_preserve_records_and_unmapped_inputs_retain_originals()
             .count(),
         blocked.len()
     );
-    for row in rows
-        .iter()
-        .filter(|row| row.status == disk_archive::state::Status::Deleted)
-    {
-        verify_redacted_object(&mock, row, &expected, &scanner).await?;
-    }
-    mock.shutdown().await?;
     Ok(())
 }
 
