@@ -40,7 +40,7 @@ rusqlite = { version = "=0.41.1", default-features = false, features = [
   "bundled",
 ], optional = true }
 serde = { version = "=1.0.229", features = ["derive"], optional = true }
-serde_json = { version = "=1.0.154", features = ["raw_value"], optional = true }
+serde_json = { version = "=1.0.157", features = ["raw_value"], optional = true }
 aws-sdk-s3 = { version = "=1.153.0", default-features = false, features = [
   "behavior-version-latest",
   "default-https-client",

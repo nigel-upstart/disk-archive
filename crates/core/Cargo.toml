@@ -10,7 +10,7 @@ repository.workspace = true
 disk-archive-verified = { version = "0.1.0", path = "../verified" }
 regex = "1.13.1"
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 zeroize = "1.9.1"
 
 [lints]

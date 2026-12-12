@@ -10,6 +10,10 @@ Single/double quotes delimit literal values, not shell strings. No interpolation
 export, escapes, inline comments or multiline values. Global environment is never
 modified. Standard AWS credentials stay with the SDK provider chain.
 
+The loader also accepts the two standard OTLP endpoint settings documented in
+[usage](../../docs/usage.md#opentelemetry-metrics). It forwards the selected value to
+the CLI for validation only if metrics export is enabled.
+
 Required: `DISK_ARCHIVE_BUCKET`, `DISK_ARCHIVE_PREFIX`. Optional:
 
 | Suffix after `DISK_ARCHIVE_` | Default / contract |
@@ -29,7 +33,7 @@ Required: `DISK_ARCHIVE_BUCKET`, `DISK_ARCHIVE_PREFIX`. Optional:
 | `MAX_LITERAL_COPY_BYTES` | 64 MiB literal copy traffic per line; max 1 GiB |
 | `MAX_DROP_LINES` | 4096; max 65536 |
 
-All budgets are positive. Empty optional values are invalid. Relative setting
+All budgets are positive. Empty optional `DISK_ARCHIVE_*` values are invalid. Relative setting
 paths resolve against supplied absolute cwd. Paths containing `;` cannot be represented in
 root lists. No personal roots, work directory or destination defaults exist.
 

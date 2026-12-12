@@ -49,6 +49,10 @@ multiple-versions = "deny"
 wildcards = "deny"
 # Add only explicitly reviewed duplicate versions, with an explanation and issue.
 skip = [
+  { crate = "getrandom@0.3.4", reason = "Owner: maintainer; #61; expires 2027-02-23; pinned OpenTelemetry HTTP protobuf includes the SDK trace ID RNG API" },
+  { crate = "r-efi@5.3.0", reason = "Owner: maintainer; #61; expires 2027-02-23; all-target metadata for the SDK RNG getrandom 0.3 UEFI bindings" },
+  { crate = "rand@0.9.5", reason = "Owner: maintainer; #61; expires 2027-02-23; pinned OpenTelemetry SDK trace ID API uses rand 0.9" },
+  { crate = "rand_core@0.9.5", reason = "Owner: maintainer; #61; expires 2027-02-23; pinned OpenTelemetry SDK RNG traits for rand 0.9" },
   { crate = "miniz_oxide@0.8.9", reason = "Owner: maintainer; #8; expires 2027-02-23; optional DHAT backtrace/object API vs current gzip compression API" },
   { crate = "rustc-hash@1.1.0", reason = "Owner: maintainer; #8; expires 2027-02-23; optional DHAT 0.3.3 hash-map API vs native catalog rustc-hash 2 API" },
   { crate = "untrusted@0.7.1", reason = "Owner: maintainer; #17; expires 2027-02-23; Kingfisher aws-lc-rs parser API vs SDK rustls-webpki parser API" },
@@ -81,5 +85,6 @@ allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = [
   "https://github.com/awslabs/aws-s3-transfer-manager-rs",
   "https://github.com/mongodb/kingfisher",
+  "https://github.com/open-telemetry/opentelemetry-rust",
 ]
 required-git-spec = "rev"

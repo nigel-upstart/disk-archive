@@ -25,8 +25,8 @@ not the env file's directory. No configuration directory is created during looku
 
 Use one `KEY=value` per line. Full-line comments and blank lines are allowed; quoted values
 are literal. There is no shell expansion, interpolation, `export`, multiline syntax or inline
-comment syntax. Duplicate file keys, unknown app settings, empty optional settings and invalid
-values are errors. See the core configuration table for redaction budgets.
+comment syntax. Duplicate file keys, unknown settings and empty or invalid archive settings
+are errors. See the core configuration table for redaction budgets.
 
 | Setting | Operator meaning |
 | --- | --- |
@@ -173,6 +173,29 @@ state records.
 Use [recovery](migration-recovery.md) for cancellation, conflicts and retained files.
 The 51 synchronous production-source obligations carry Verus proof claims; the async application
 and its filesystem, SDK and privacy adapters are tested/reviewed code, not a whole-application theorem.
+
+### OpenTelemetry metrics
+
+Pass `--otlp-metrics` with `--quiescent` to send one OTLP/HTTP protobuf batch after a
+completed mutable run. A local Collector listening on `http://localhost:4318/v1/metrics`
+works with the default endpoint. Set `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` for a complete
+metrics URL or `OTEL_EXPORTER_OTLP_ENDPOINT` for a base URL. The metrics URL takes
+precedence, and the base URL gets `/v1/metrics` appended. Set either value in the selected
+`.env` file or override it with a non-empty value in the process environment. Use an HTTP
+or HTTPS URL without user info, query parameters or a fragment. HTTPS uses system trust roots.
+
+| Metric | Value |
+| --- | --- |
+| `disk_archive.files.archived` | Delta count of completed archives whose sources were deleted in this run, from the CLI's `deleted` count. |
+| `disk_archive.files.retained` | Delta count of retention events by the CLI's fixed `reason` labels. Reasons with zero events are omitted. |
+| `disk_archive.run.duration` | One histogram observation in seconds, covering mutable setup and archive shutdown. |
+
+The resource contains the fixed `service.name=disk-archive`. Payloads carry only the metrics
+above and their static labels. Ambient OTLP headers and resource attributes stay local.
+The exporter uses a direct connection, with a two-second total wait budget and no retry.
+Setup and delivery failures are silent. Archive verification, deletion, the CLI summary
+and exit status are independent of the receiver. Dry-run, cancelled runs and runs that
+fail before producing a terminal report do not export.
 
 ## Validation still required
 

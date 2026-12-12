@@ -3,8 +3,23 @@
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::PathBuf;
+use std::time::Duration;
+
+use disk_archive_core::config::MetricsEndpoint;
 
 use crate::{Error, pipeline::Report};
+
+mod telemetry;
+
+/// Metrics transport selected for a completed mutable CLI run.
+#[derive(Default)]
+pub enum MetricsExport {
+    /// Metrics are off unless explicitly requested.
+    #[default]
+    Disabled,
+    /// Export one aggregate OTLP/HTTP protobuf batch.
+    OtlpHttp,
+}
 
 /// Shell options separate from core's read-only dotenv configuration.
 #[derive(Default)]
@@ -27,6 +42,8 @@ pub struct Arguments {
     pub help: bool,
     /// Optional diagnostics; parsed without initialization and ignored by dry-run.
     pub profile: Option<crate::profile::Request>,
+    /// Export one aggregate metrics batch after a completed mutable run.
+    pub metrics_export: MetricsExport,
 }
 
 impl Arguments {
@@ -49,6 +66,7 @@ impl Arguments {
             match name {
                 "--dry-run" => result.dry_run = true,
                 "--quiescent" => result.quiescent = true,
+                "--otlp-metrics" => result.metrics_export = MetricsExport::OtlpHttp,
                 "--help" => result.help = true,
                 "--env-file" => {
                     let value = args.next().ok_or(Error::Configuration)?;
@@ -147,5 +165,32 @@ pub fn write_report(
     Ok(())
 }
 
+/// Opt-in data for publishing one aggregate batch at the end of a mutable CLI run.
+pub struct RunMetrics<'a> {
+    /// Standard OTLP endpoint override. Defaults to the local Collector endpoint.
+    pub endpoint: Option<&'a MetricsEndpoint>,
+    /// Time spent in the mutable run, including setup and final archive cleanup.
+    pub elapsed: Duration,
+}
+
+/// Write the CLI summary and optionally publish metrics after the archive run has drained.
+///
+/// # Errors
+/// Preserves errors from [`write_report`]. Export is best effort.
+pub fn finish_run(
+    report: &Report,
+    summary: impl Write,
+    diagnostics: impl Write,
+    metrics: Option<RunMetrics<'_>>,
+) -> Result<(), Error> {
+    let result = write_report(report, summary, diagnostics);
+    if let Some(metrics) = metrics
+        && !report.cancelled
+    {
+        telemetry::export(metrics.endpoint, report, metrics.elapsed);
+    }
+    result
+}
+
 /// Public usage text contains no operational configuration or default destination.
-pub const USAGE: &str = "disk-archive [--env-file PATH] [--dry-run] [--limit N] [--workers N]\n  [--queue-capacity N] [--blocking-threads N] [--quiescent]\n\n--dry-run inspects metadata only; redaction/verification remain unknown.\nMutation requires --quiescent: every writer must honor the source directory locks.\n";
+pub const USAGE: &str = "disk-archive [--env-file PATH] [--dry-run] [--limit N] [--workers N]\n  [--queue-capacity N] [--blocking-threads N] [--quiescent] [--otlp-metrics]\n\n--dry-run inspects metadata only; redaction/verification remain unknown.\nMutation requires --quiescent: every writer must honor the source directory locks.\n--otlp-metrics exports aggregate OTLP/HTTP metrics after a completed mutable run.\n";

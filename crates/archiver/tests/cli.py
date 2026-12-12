@@ -4,6 +4,7 @@
 import argparse
 import os
 import pathlib
+import socket
 import subprocess
 import tempfile
 import time
@@ -83,6 +84,23 @@ class CliTests(unittest.TestCase):
                          (after.st_atime_ns, after.st_mtime_ns, after.st_ctime_ns))
         self.assertEqual(set(self.work.iterdir()), {state})
         self.assertEqual(state.read_bytes(), b"synthetic sentinel, deliberately not SQLite")
+
+    def test_dry_run_never_connects_to_configured_otlp_receiver(self):
+        with socket.socket() as receiver:
+            receiver.bind(("127.0.0.1", 0))
+            receiver.listen()
+            receiver.settimeout(0.1)
+            port = receiver.getsockname()[1]
+            (self.base / ".env").write_text(
+                f"OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=http://127.0.0.1:{port}/metrics\n"
+            )
+            result = self.run_cli("--dry-run", "--otlp-metrics")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, "eligible=1 retained=0 redaction=unknown verification=unknown\n")
+            self.assertEqual(result.stderr, "")
+            self.assertFalse(self.work.exists())
+            with self.assertRaises(TimeoutError):
+                receiver.accept()
 
     def test_missing_quiescence_is_rejected_before_mutable_setup(self):
         self.assert_static_failure(self.run_cli())

@@ -9,6 +9,8 @@ use crate::key::KeyPrefix;
 use crate::redaction::Limits;
 
 const MAX_ENV_BYTES: u64 = 65_536;
+const OTLP_METRICS_ENDPOINT: &str = "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT";
+const OTLP_BASE_ENDPOINT: &str = "OTEL_EXPORTER_OTLP_ENDPOINT";
 
 /// Static, value-free configuration failures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,6 +21,14 @@ pub enum ConfigError {
     Syntax,
     /// A setting is unknown, non-Unicode, missing, or invalid.
     Setting,
+}
+
+/// Optional OTLP HTTP destination override. The shell validates it only when exporting.
+pub enum MetricsEndpoint {
+    /// Complete signal-specific endpoint.
+    Signal(OsString),
+    /// Base endpoint to which the OTLP metrics path is appended.
+    Base(OsString),
 }
 
 /// Validated settings. Deliberately no Debug: paths and destinations are operational data.
@@ -45,13 +55,15 @@ pub struct Config {
     pub workers: usize,
     /// Redaction resource budgets.
     pub redaction: Limits,
+    /// Standard OTLP endpoint settings, independent of archive validity.
+    pub metrics_endpoint: Option<MetricsEndpoint>,
 }
 
 /// Selected environment snapshot. Only this module accesses the ambient environment.
 pub struct Environment(BTreeMap<OsString, OsString>);
 
 impl Environment {
-    /// Snapshot app settings, XDG path and AWS CA bundle only, never AWS credentials.
+    /// Snapshot app settings, XDG path, AWS CA bundle and OTLP endpoints, never AWS credentials.
     #[must_use]
     pub fn capture() -> Self {
         Self::from_pairs(std::env::vars_os())
@@ -66,6 +78,8 @@ impl Environment {
                 .filter(|(k, _)| {
                     k == "XDG_CONFIG_HOME"
                         || k == "AWS_CA_BUNDLE"
+                        || k == OTLP_METRICS_ENDPOINT
+                        || k == OTLP_BASE_ENDPOINT
                         || k.to_string_lossy().starts_with("AWS_ENDPOINT_URL")
                         || k.to_string_lossy().starts_with("DISK_ARCHIVE_")
                 })
@@ -111,10 +125,34 @@ impl Config {
             let bundle = bundle.to_str().ok_or(ConfigError::Setting)?;
             values.insert("DISK_ARCHIVE_CA_BUNDLE".into(), bundle.into());
         }
-        Self::from_values(&values, cwd)
+        let metrics_endpoint = [OTLP_METRICS_ENDPOINT, OTLP_BASE_ENDPOINT].map(|key| {
+            let file_value = values.remove(key);
+            environment
+                .0
+                .get(std::ffi::OsStr::new(key))
+                .filter(|value| !value.is_empty())
+                .cloned()
+                .or_else(|| {
+                    file_value
+                        .filter(|value| !value.is_empty())
+                        .map(OsString::from)
+                })
+        });
+        let [signal, base] = metrics_endpoint;
+        Self::from_values(
+            &values,
+            cwd,
+            signal
+                .map(MetricsEndpoint::Signal)
+                .or_else(|| base.map(MetricsEndpoint::Base)),
+        )
     }
 
-    fn from_values(values: &BTreeMap<String, String>, cwd: &Path) -> Result<Self, ConfigError> {
+    fn from_values(
+        values: &BTreeMap<String, String>,
+        cwd: &Path,
+        metrics_endpoint: Option<MetricsEndpoint>,
+    ) -> Result<Self, ConfigError> {
         const KNOWN: &[&str] = &[
             "BUCKET",
             "PREFIX",
@@ -197,6 +235,7 @@ impl Config {
                 )?,
                 max_drop_lines: settings.size("MAX_DROP_LINES", 4096, 65_536)?,
             },
+            metrics_endpoint,
         })
     }
 }
@@ -345,7 +384,8 @@ fn parse_env(text: &str) -> Result<BTreeMap<String, String>, ConfigError> {
     {
         let (key, value) = line.split_once('=').ok_or(ConfigError::Syntax)?;
         let key = key.trim();
-        if !key.starts_with("DISK_ARCHIVE_")
+        if !(key.starts_with("DISK_ARCHIVE_")
+            || matches!(key, OTLP_METRICS_ENDPOINT | OTLP_BASE_ENDPOINT))
             || !key
                 .bytes()
                 .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')

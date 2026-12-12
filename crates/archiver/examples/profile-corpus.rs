@@ -109,6 +109,7 @@ fn corpus() -> Result<Corpus, Error> {
     }
     // Config is constructed directly: not even synthetic cwd/XDG dotenv discovery is needed.
     let config = Arc::new(Config {
+        metrics_endpoint: None,
         bucket: "synthetic-archive".into(),
         prefix: KeyPrefix::new(b"synthetic").map_err(|_| Error::Configuration)?,
         aws_profile: None,
