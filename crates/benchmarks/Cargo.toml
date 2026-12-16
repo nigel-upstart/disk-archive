@@ -39,7 +39,7 @@ rusqlite = { version = "=0.41.1", default-features = false, features = [
   "libsqlite3-sys",
   "bundled",
 ], optional = true }
-serde = { version = "=1.0.229", features = ["derive"], optional = true }
+serde = { version = "=1.0.230", features = ["derive"], optional = true }
 serde_json = { version = "=1.0.157", features = ["raw_value"], optional = true }
 aws-sdk-s3 = { version = "=1.153.0", default-features = false, features = [
   "behavior-version-latest",
