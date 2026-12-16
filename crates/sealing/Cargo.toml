@@ -20,7 +20,7 @@ zeroize = "1.9.1"
 
 [dev-dependencies]
 disk-archive-scanner = { path = "../scanner", version = "=0.1.0" }
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 tempfile = "3.27.0"
 
 [lints]

@@ -84,6 +84,13 @@ impl RetentionCounts {
         self.0.get(&reason).copied().unwrap_or_default()
     }
 
+    /// Nonzero counts with the same static reason labels used in the CLI summary.
+    pub(crate) fn labeled_counts(&self) -> impl Iterator<Item = (&'static str, usize)> + '_ {
+        self.0
+            .iter()
+            .map(|(reason, &count)| (reason.label(), count))
+    }
+
     pub(super) fn record(&mut self, reason: RetentionReason, count: usize) -> Result<(), Error> {
         if count != 0 {
             let bucket = self.0.entry(reason).or_default();
@@ -103,8 +110,8 @@ impl RetentionCounts {
 impl fmt::Display for RetentionCounts {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut separator = "";
-        for (reason, count) in &self.0 {
-            write!(f, "{separator}{}={count}", reason.label())?;
+        for (label, count) in self.labeled_counts() {
+            write!(f, "{separator}{label}={count}")?;
             separator = " ";
         }
         Ok(())

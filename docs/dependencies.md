@@ -15,6 +15,7 @@ not automatically trustworthy: review upstream changes and advisories before upg
 | --- | --- | --- | --- |
 | AWS S3 transfer manager + synthetic mock | https://github.com/awslabs/aws-s3-transfer-manager-rs | `dc391970cd36e0d6d6ed044dcb3351b26131e9be` | Preview 0.3.1; Apache-2.0; manifest-only audited local patch |
 | Kingfisher scanner/core/rules | https://github.com/mongodb/kingfisher | `98b67a0211b9818169cb0c3923619c00dd95c98b` | v2.20.0; scanner 4.1.0, core 2.1.0, rules 3.3.0; built-in detection only; #34 |
+| OpenTelemetry Rust API, SDK, HTTP, OTLP and proto | https://github.com/open-telemetry/opentelemetry-rust | `372ebbc74d4dba71bb9820732f57f7316b4e7a1e` | 0.33.1 release (Apache-2.0), aggregate OTLP/HTTP protobuf for #61 |
 
 The scanner uses source-built Vectorscan/sys 0.1.4. The workspace and fuzz graphs select no
 Kingfisher scanner features and only `__scanner-internals` for rules. Catalog updates require
@@ -43,6 +44,24 @@ for an upstream Smithy release supporting patched Hickory and remove this patch 
 Exact duplicate-API and foldhash-Zlib allowances in deny.toml expire 2027-02-23.
 The macOS-only core-foundation duplicate is required by Hickory's
 system-configuration DNS integration versus rustls-native-certs' security-framework ABI.
+
+## Optional OTLP run metrics (issue 61)
+
+The [OpenTelemetry 0.33.1 release](https://github.com/open-telemetry/opentelemetry-rust/releases/tag/opentelemetry-0.33.1)
+supplies the official metrics API, SDK and exporter. The application selects HTTP protobuf,
+turns off upstream defaults, and installs a meter provider only during explicit CLI export.
+The pinned upstream `http-proto` feature also compiles trace types. The feature gate permits
+those types and rejects logs, internal SDK diagnostics, gRPC and upstream default HTTP clients.
+The custom HTTP adapter reuses the already-locked Hyper, HTTP, async-trait and Rustls/AWS-LC
+versions. Prost and the upstream message types decode the loopback payload in tests.
+The adapter filters ambient headers and provides a bounded response body and request lifetime.
+The upstream trace types require the SDK's rand 0.9 graph. Version-specific duplicate
+entries for rand, rand_core, getrandom and the all-target UEFI bindings expire 2027-02-23.
+Advisory, license and source gates apply to those versions.
+
+Track security fixes and monthly exporter compatibility under #61. Review feature and crypto
+resolution, then rerun the loopback wire/privacy, disabled, dry-run and stalled collector controls
+as well as all supply-chain and SBOM gates before updating.
 
 ## Credential error classification (issue 36)
 

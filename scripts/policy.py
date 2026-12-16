@@ -14,6 +14,7 @@ import tomllib
 GIT_SOURCES = {
     "https://github.com/awslabs/aws-s3-transfer-manager-rs",
     "https://github.com/mongodb/kingfisher",
+    "https://github.com/open-telemetry/opentelemetry-rust",
 }
 MAX_FILE_BYTES = 1024 * 1024
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -136,6 +137,19 @@ def check_scanner_features(name: str, features: list[str]) -> None:
         raise ValueError("kingfisher-scanner must remain byte-only; validation and all opt-in features are forbidden")
 
 
+def check_otel_features(name: str, features: list[str]) -> None:
+    """The pinned http-proto feature includes trace support but no trace provider is installed."""
+    allowed = {
+        "opentelemetry": {"metrics", "trace", "futures", "futures-core", "futures-sink", "pin-project-lite", "thiserror"},
+        "opentelemetry_sdk": {"metrics", "trace", "percent-encoding", "rand"},
+        "opentelemetry-http": set(),
+        "opentelemetry-otlp": {"http-proto", "metrics", "trace", "prost", "http", "httpdate", "opentelemetry-http"},
+        "opentelemetry-proto": {"gen-tonic-messages", "metrics", "trace", "prost"},
+    }
+    if name in allowed and set(features) - allowed[name]:
+        raise ValueError(f"unapproved OpenTelemetry transport, signal or diagnostics feature: {name}")
+
+
 def check_exceptions(text: str, today: datetime.date | None = None) -> None:
     """Exceptions are exact, attributed, tracked and expire in actual hooks/CI."""
     data = tomllib.loads(text)
@@ -248,6 +262,7 @@ def check_workspace() -> None:
     for node in metadata["resolve"]["nodes"]:
         package = next(package for package in metadata["packages"] if package["id"] == node["id"])
         check_scanner_features(package["name"], node["features"])
+        check_otel_features(package["name"], node["features"])
         if package["name"] == "aws-config" and "credentials-process" in node["features"]:
             raise ValueError("aws-config credentials-process must remain disabled, including transitive features")
 
