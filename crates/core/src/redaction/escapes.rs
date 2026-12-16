@@ -28,6 +28,9 @@ pub(super) fn replace(
         needles.visit_occurrences_bounded(line, work, aligned)
     })?;
     needles::replace_all_bounded_guarded(line, needles, max_bytes, json_cuts, |current, needle| {
+        // Unlike the one-time initial fast path, later passes can probe the
+        // same bytes repeatedly, even if neither grammar finds an atom.
+        charge(work, current.len().saturating_mul(2))?;
         check(current, work, None, |work, aligned| {
             needles::visit_overlapping_bounded(current, needle, work, aligned)
         })

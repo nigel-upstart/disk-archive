@@ -186,24 +186,19 @@ async fn escape_splitting_replacement_in_another_record_retains_original()
 -> Result<(), Box<dyn std::error::Error>> {
     use std::os::unix::fs::MetadataExt as _;
     // Only the keyed record is detected; value-based replacement would split
-    // the other record's `\u006d` escape. Redaction must block the file.
+    // the other record's JSON or percent escape. Both must block the file.
+    let keyed = r#"{"hidden":"key=demo_abcd1234efgh%35%36%37%38"}"#;
+    let unicode = r#"{"other":"\u006demo_abcd1234efgh%35%36%37%38"}"#;
+    let percent = r#"{"other":"%6demo_abcd1234efgh%35%36%37%38"}"#;
     for input in [
-        concat!(
-            r#"{"hidden":"key=demo_abcd1234efgh%35%36%37%38"}"#,
-            "\n",
-            r#"{"other":"\u006demo_abcd1234efgh%35%36%37%38"}"#,
-            "\n",
-        ),
-        concat!(
-            r#"{"other":"\u006demo_abcd1234efgh%35%36%37%38"}"#,
-            "\n",
-            r#"{"hidden":"key=demo_abcd1234efgh%35%36%37%38"}"#,
-            "\n",
-        ),
+        format!("{keyed}\n{unicode}\n"),
+        format!("{unicode}\n{keyed}\n"),
+        format!("{keyed}\n{percent}\n"),
+        format!("{percent}\n{keyed}\n"),
     ] {
         let fixture = Fixture::new(1)?;
         let path = fixture.root.join("0.jsonl");
-        tokio::fs::write(&path, input).await?;
+        tokio::fs::write(&path, &input).await?;
         let before = tokio::fs::metadata(&path).await?;
         let store = Arc::new(fixture.store());
         let services = fixture.services(store.clone(), Arc::new(KeyedSpellingScanner))?;

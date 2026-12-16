@@ -55,6 +55,39 @@ fn the_first_and_later_passes_share_the_search_budget() -> TestResult {
 }
 
 #[test]
+fn intermediate_probes_spend_work_even_when_there_are_no_escape_atoms() -> TestResult {
+    let input = br"synthetic-value and literal % with invalid \q";
+    let expected = br"[REDACTED-fixture] and literal % with invalid \q";
+    let one_probe = expected.len() * 2;
+    for (work, should_block) in [(one_probe, true), (one_probe * 2, false)] {
+        let mut builder = PlanBuilder::new(Limits {
+            max_escape_search_work: work,
+            ..Limits::default()
+        })
+        .map_err(|_| "limits")?;
+        for raw in ["synthetic-value", "absent-one", "absent-two"] {
+            builder
+                .push(&FindingRaw {
+                    label: "fixture",
+                    raw,
+                })
+                .map_err(|_| "finding")?;
+        }
+        let plan = builder.finish([]).map_err(|_| "plan")?;
+        let mut output = Vec::new();
+        let result = plan.redact(input.as_slice(), &mut output);
+        if should_block {
+            assert_eq!(result, Err(RedactError::Budget));
+            assert_eq!(output.len(), 0);
+        } else {
+            assert_eq!(result.map_err(|_| "redact")?.replacements, 1);
+            assert!(output.as_slice().eq(expected));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn repeated_aligned_matches_fit_the_default_search_budget() -> TestResult {
     let raw = "f".repeat(40);
     let mut builder = PlanBuilder::new(Limits::default()).map_err(|_| "limits")?;

@@ -812,11 +812,11 @@ fn encoded_matches_cannot_remove_json_field_delimiters() -> Result<(), Box<dyn s
     Ok(())
 }
 
-/// Scan and redact like the archiver: `None` means blocked (original retained).
-fn redact_or_block(
+/// Build the literal plan, or return `None` when the scanner blocks the input.
+fn scan_redaction_plan(
     scanner: &Scanner,
     input: &[u8],
-) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, Box<dyn std::error::Error>> {
+) -> Result<Option<disk_archive_core::redaction::RedactionPlan>, Box<dyn std::error::Error>> {
     use disk_archive_core::redaction::{FindingRaw, Limits as RedactionLimits, PlanBuilder};
     let mut builder = PlanBuilder::new(RedactionLimits::default()).map_err(|_| "plan")?;
     let outcome = scanner.scan(input, |finding| {
@@ -832,12 +832,19 @@ fn redact_or_block(
         Err(error) => return Err(format!("unexpected scan error: {error:?}").into()),
         Ok(_) => {}
     }
+    Ok(Some(builder.finish([]).map_err(|_| "plan finish")?))
+}
+
+/// Scan and redact like the archiver: `None` means blocked (original retained).
+fn redact_or_block(
+    scanner: &Scanner,
+    input: &[u8],
+) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, Box<dyn std::error::Error>> {
+    let Some(plan) = scan_redaction_plan(scanner, input)? else {
+        return Ok(None);
+    };
     let mut output = zeroize::Zeroizing::new(Vec::new());
-    match builder
-        .finish([])
-        .map_err(|_| "plan finish")?
-        .redact(input, &mut *output)
-    {
+    match plan.redact(input, &mut *output) {
         // The archiver maps both literal and JSONL boundary errors to blocking.
         Err(
             disk_archive_core::redaction::RedactError::EscapeBoundary
@@ -943,6 +950,21 @@ fn escape_spellings_keep_other_records_valid_or_block() -> Result<(), Box<dyn st
                 ..Limits::default()
             },
         )?;
+        // The second record is valid JSON with no JSON escape to cut. Only
+        // the percent-atom guard can stop the replacement that cuts `%6d`.
+        let detected = r#"{"hidden":"key=demo_abcd1234efgh%35%36%37%38"}"#;
+        let split = r#"{"other":"%6demo_abcd1234efgh%35%36%37%38"}"#;
+        for input in [
+            format!("{split}\n{detected}\n"),
+            format!("{detected}\n{split}\n"),
+        ] {
+            let plan = scan_redaction_plan(&scanner, input.as_bytes())?
+                .ok_or("expected the scanner to build a redaction plan")?;
+            assert_eq!(
+                plan.redact(input.as_bytes(), std::io::sink()),
+                Err(disk_archive_core::redaction::RedactError::EscapeBoundary)
+            );
+        }
         for (first, second) in keyed {
             for input in [
                 format!("{first}\n{second}\n"),

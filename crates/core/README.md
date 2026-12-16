@@ -55,10 +55,11 @@ not a CPU-instruction/time theorem or a budget for regex work/comparison lengths
 <!-- coderabbit-ai-generated-section:v1:7872afd07324d04128dc09a5b3fd6a158190d59147434c723d358644c88c93b0 -->
 
 Literal replacement on every transformed line, JSON or non-JSON, uses escape
-alignment with a shared per-line budget. It charges compared bytes in the initial
-check and in later replacement passes whose input may have changed. When a match
-is found, bounded JSON and percent decoding projects forbidden cuts back to their
-source positions, including nested atoms. Exhaustion blocks the file.
+alignment with a shared per-line budget. It charges compared bytes and reserves
+enough work to probe for JSON and percent escapes before each later needle pass
+after a substitution, even if the probe finds no escapes. When a match is found,
+bounded decoding projects forbidden cuts back to their source positions,
+including nested atoms. Exhaustion blocks the file.
 
 <!-- /coderabbit-ai-generated:v1 -->
 
