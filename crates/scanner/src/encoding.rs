@@ -6,7 +6,11 @@ use base64::{
 };
 use kingfisher_vectorscan::BlockScanner;
 use regex_syntax::hir::{Class, Hir, HirKind};
-use std::{cell::OnceCell, rc::Rc};
+use std::{
+    cell::{OnceCell, RefCell},
+    collections::HashSet,
+    rc::Rc,
+};
 
 use zeroize::{Zeroize, Zeroizing};
 
@@ -77,6 +81,9 @@ pub(super) struct Provenance<'a> {
     runs: Vec<Run>,
     // Root-carrier escape-atom boundaries, shared by every nested projection.
     boundaries: Rc<OnceCell<Vec<u8>>>,
+    // (rule index, source span) already reported for this root carrier. Each
+    // insert precedes a counted callback, so the findings limit bounds it.
+    emitted: Rc<RefCell<HashSet<(usize, usize, usize)>>>,
 }
 
 const JSON_BOUNDARY: u8 = 1;
@@ -131,7 +138,15 @@ impl<'a> Provenance<'a> {
                 source: 0..source.len(),
             }],
             boundaries: Rc::new(OnceCell::new()),
+            emitted: Rc::new(RefCell::new(HashSet::new())),
         }
+    }
+
+    /// Whether this rule has not yet reported this root-carrier source span.
+    pub(super) fn first_emission(&self, rule: usize, range: std::ops::Range<usize>) -> bool {
+        self.emitted
+            .borrow_mut()
+            .insert((rule, range.start, range.end))
     }
 
     /// Value-based redaction rewrites every occurrence of a spelling and of its
@@ -275,6 +290,7 @@ impl<'a> Provenance<'a> {
             line: self.line,
             runs,
             boundaries: Rc::clone(&self.boundaries),
+            emitted: Rc::clone(&self.emitted),
         }
     }
 }

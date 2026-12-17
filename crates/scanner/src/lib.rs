@@ -473,6 +473,12 @@ impl Scanner {
                 let Some(origin) = provenance else {
                     return Ok(true);
                 };
+                // A full match at a fabricated edge can suppress later matches
+                // even when its own secret capture is unchanged.
+                let full = captures.get(0).ok_or(ScanError::Engine)?;
+                if full.start() == 0 || full.end() >= bytes.len() {
+                    return Ok(true);
+                }
                 let range = origin.original(secret.range());
                 if let Some(range) = origin.encoded(secret.range()) {
                     let raw = origin.source.get(range.clone()).ok_or(ScanError::Engine)?;
@@ -500,6 +506,11 @@ impl Scanner {
                         )
                         .ok_or(ScanError::Budget)?;
                     line_cursor = range.start;
+                    // Several decode branches can map the same rule to the same
+                    // source span. Report it once; later matches are still checked.
+                    if !origin.first_emission(index, range.clone()) {
+                        continue;
+                    }
                     consume(Finding {
                         rule_id: rule.id(),
                         redaction_label: self.labels.get(index).ok_or(ScanError::Engine)?,

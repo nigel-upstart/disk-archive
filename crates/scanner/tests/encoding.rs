@@ -812,11 +812,11 @@ fn encoded_matches_cannot_remove_json_field_delimiters() -> Result<(), Box<dyn s
     Ok(())
 }
 
-/// Scan and redact like the archiver: `None` means blocked (original retained).
-fn redact_or_block(
+/// Build the literal plan, or return `None` when the scanner blocks the input.
+fn scan_redaction_plan(
     scanner: &Scanner,
     input: &[u8],
-) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, Box<dyn std::error::Error>> {
+) -> Result<Option<disk_archive_core::redaction::RedactionPlan>, Box<dyn std::error::Error>> {
     use disk_archive_core::redaction::{FindingRaw, Limits as RedactionLimits, PlanBuilder};
     let mut builder = PlanBuilder::new(RedactionLimits::default()).map_err(|_| "plan")?;
     let outcome = scanner.scan(input, |finding| {
@@ -832,13 +832,27 @@ fn redact_or_block(
         Err(error) => return Err(format!("unexpected scan error: {error:?}").into()),
         Ok(_) => {}
     }
+    Ok(Some(builder.finish([]).map_err(|_| "plan finish")?))
+}
+
+/// Scan and redact like the archiver: `None` means blocked (original retained).
+fn redact_or_block(
+    scanner: &Scanner,
+    input: &[u8],
+) -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, Box<dyn std::error::Error>> {
+    let Some(plan) = scan_redaction_plan(scanner, input)? else {
+        return Ok(None);
+    };
     let mut output = zeroize::Zeroizing::new(Vec::new());
-    builder
-        .finish([])
-        .map_err(|_| "plan finish")?
-        .redact(input, &mut *output)
-        .map_err(|_| "redact")?;
-    Ok(Some(output))
+    match plan.redact(input, &mut *output) {
+        // The archiver maps both literal and JSONL boundary errors to blocking.
+        Err(
+            disk_archive_core::redaction::RedactError::EscapeBoundary
+            | disk_archive_core::redaction::RedactError::JsonBoundary,
+        ) => Ok(None),
+        Err(_) => Err("redact".into()),
+        Ok(_) => Ok(Some(output)),
+    }
 }
 
 /// Every backslash must begin a complete JSON escape atom.
@@ -909,6 +923,60 @@ fn escape_spellings_keep_other_records_valid_or_block() -> Result<(), Box<dyn st
         (aligned, r#"{"other":"\\\\\u0064emo_abcd1234efgh5678"}"#),
         (percent, r#"{"other":"\u006demo_abcd1234efgh%35%36%37%38"}"#),
     ];
+    // A context-requiring rule detects only the first record, so the second
+    // cannot rely on its own scan: redaction must not split its escapes.
+    let context = || {
+        RulesDatabase::from_rules(vec![Rule::new(RuleSyntax::new(
+            "fixture.encoding",
+            "Synthetic context",
+            r"key=(demo_[a-z0-9]{16})",
+        ))])
+    };
+    let keyed = [
+        (
+            r#"{"hidden":"key=demo_abcd1234efgh%35%36%37%38"}"#,
+            r#"{"other":"\u006demo_abcd1234efgh%35%36%37%38"}"#,
+        ),
+        (
+            r#"{"hidden":"key=\u0064emo_abcd1234efgh5678"}"#,
+            r#"{"other":"\\\u0064emo_abcd1234efgh5678"}"#,
+        ),
+    ];
+    for chunk in [1, 64 * 1024] {
+        let scanner = Scanner::new(
+            context()?,
+            Limits {
+                chunk_bytes: chunk,
+                ..Limits::default()
+            },
+        )?;
+        // The second record is valid JSON with no JSON escape to cut. Only
+        // the percent-atom guard can stop the replacement that cuts `%6d`.
+        let detected = r#"{"hidden":"key=demo_abcd1234efgh%35%36%37%38"}"#;
+        let split = r#"{"other":"%6demo_abcd1234efgh%35%36%37%38"}"#;
+        for input in [
+            format!("{split}\n{detected}\n"),
+            format!("{detected}\n{split}\n"),
+        ] {
+            let plan = scan_redaction_plan(&scanner, input.as_bytes())?
+                .ok_or("expected the scanner to build a redaction plan")?;
+            assert_eq!(
+                plan.redact(input.as_bytes(), std::io::sink()),
+                Err(disk_archive_core::redaction::RedactError::EscapeBoundary)
+            );
+        }
+        for (first, second) in keyed {
+            for input in [
+                format!("{first}\n{second}\n"),
+                format!("{second}\n{first}\n"),
+            ] {
+                assert!(
+                    redact_or_block(&scanner, input.as_bytes())?.is_none(),
+                    "{input}"
+                );
+            }
+        }
+    }
     for chunk in [1, 64 * 1024] {
         let scanner = scanner(chunk)?;
         for (first, second) in cases {
@@ -928,5 +996,58 @@ fn escape_spellings_keep_other_records_valid_or_block() -> Result<(), Box<dyn st
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn decoded_matches_at_artificial_carrier_edges_block() -> Result<(), Box<dyn std::error::Error>> {
+    // `\A` can match at the second carrier's start only because the carrier
+    // was cut there; in the full input the rule cannot match at all.
+    let db = RulesDatabase::from_rules(vec![Rule::new(RuleSyntax::new(
+        "fixture.anchor",
+        "Synthetic start anchor",
+        r"\Akey=(?P<TOKEN>demo_[a-z0-9]{16})",
+    ))])?;
+    let scanner = Scanner::new(db, Limits::default())?;
+    let input = "header!\nkey=\\u0064emo_abcd1234efgh5678\n";
+    assert_eq!(
+        scanner.scan(input.as_bytes(), |_| Ok(())),
+        Err(ScanError::UnsupportedEncoding)
+    );
+    Ok(())
+}
+
+#[test]
+fn one_source_span_is_reported_once_across_decode_branches()
+-> Result<(), Box<dyn std::error::Error>> {
+    // JSON->percent, percent and percent->JSON all decode the same span.
+    let input = br#"{"a":"%64emo_abcd1234efgh5678","b":"\n"}"#;
+    for chunk in [1, 64 * 1024] {
+        let mut callbacks = 0;
+        let summary = scanner(chunk)?.scan(input.as_slice(), |finding| {
+            assert_eq!(finding.raw(), "%64emo_abcd1234efgh5678");
+            callbacks += 1;
+            Ok(())
+        })?;
+        assert_eq!(callbacks, 1);
+        assert_eq!(summary.findings, 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn unchanged_capture_cannot_certify_a_decoded_match_at_a_carrier_edge()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = RulesDatabase::from_rules(vec![Rule::new(RuleSyntax::new(
+        "fixture.decoded-edge",
+        "Synthetic decoded boundary",
+        r"(?:\Akey=[^\n]{0,64}|key=)(?P<TOKEN>demo_[a-z0-9]{16})",
+    ))])?;
+    let scanner = Scanner::new(db, Limits::default())?;
+    let input = b"header!\n%6bey=%64emo_abcd1234efgh5678 key=demo_ijkl1234mnop5678 !\n";
+    assert_eq!(
+        scanner.scan(input.as_slice(), |_| Ok(())),
+        Err(ScanError::UnsupportedEncoding)
+    );
     Ok(())
 }
